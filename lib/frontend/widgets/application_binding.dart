@@ -9,6 +9,7 @@ import '../../backend/controllers/playback_controller.dart';
 import '../../backend/models/listening_statistics.dart';
 import '../../backend/models/music_models.dart';
 import '../../backend/services/audio/audio_service.dart';
+import '../../backend/services/device/device_contracts.dart';
 import '../routes/app_screen.dart';
 import '../routes/frontend_navigation.dart';
 import 'presentation.dart';
@@ -50,13 +51,20 @@ class SongRemovalOutcome {
     this.cleanupError,
     this.refreshError,
     this.warnings = const [],
+    this.physicalDeleted = false,
+    this.deviceDeletionPending = false,
   });
   final Object? deletionError, cleanupError, refreshError;
   final List<String> warnings;
+  final bool physicalDeleted, deviceDeletionPending;
   bool get deleted => deletionError == null;
   String get message => !deleted
       ? 'Song was not removed: ${actionError(deletionError!)}'
-      : 'Song removed from the library. Physical audio file preserved.'
+      : '${physicalDeleted
+                ? 'Song and physical audio file deleted from the device.'
+                : deviceDeletionPending
+                ? 'Song removed from the device library. Physical file cleanup is pending.'
+                : 'Song removed from the library. Physical audio file preserved.'}'
             '${warnings.isEmpty ? '' : ' ${warnings.join(' ')}'}'
             '${cleanupError == null ? '' : ' Playback queue cleanup failed: ${actionError(cleanupError!)}'}'
             '${refreshError == null ? '' : ' A view refresh failed; refresh to reload saved data.'}';
@@ -65,7 +73,22 @@ class SongRemovalOutcome {
 /// Explicit orchestration only: all validation, queries and mutations stay in
 /// existing controllers. This does not own another domain state store.
 class FrontendActions {
-  FrontendActions(this.dependencies);
+  FrontendActions(this.dependencies) {
+    _librarySubscription = dependencies.deviceMusic?.libraryEvents.listen((
+      _,
+    ) async {
+      if (!active) return;
+      await quietly(dependencies.library.loadCachedSongs);
+      await quietly(dependencies.playlists.loadPlaylists);
+    });
+  }
+  StreamSubscription<void>? _librarySubscription;
+  void dispose() {
+    active = false;
+    ++selectionGeneration;
+    unawaited(_librarySubscription?.cancel());
+  }
+
   final AppDependencies dependencies;
   StatisticsPeriod period = StatisticsPeriod.allTime;
   String? detailSongId;
@@ -78,6 +101,17 @@ class FrontendActions {
       quietly(dependencies.playlists.loadPlaylists),
       quietly(() => dependencies.statistics.load(period: period)),
     ]);
+    if (dependencies.deviceMusic != null &&
+        dependencies.device.state.data.trustedDevice != null) {
+      await quietly(() async {
+        await dependencies.device.autoReconnect();
+        await dependencies.device.refreshDeviceInfo();
+        if (dependencies.connections.snapshot.transport == TransportKind.wifi) {
+          await dependencies.deviceMusic!.synchronize();
+        }
+        await dependencies.playback.refreshRemote();
+      });
+    }
   }
 
   Future<void> quietly(Future<void> Function() operation) async {
@@ -89,6 +123,7 @@ class FrontendActions {
   }
 
   Future<void> refreshLibrary() async {
+    await dependencies.deviceMusic?.synchronize();
     await dependencies.library.refreshLibrary();
     if (active) await dependencies.playlists.loadPlaylists();
     if (active) {
@@ -129,9 +164,11 @@ class FrontendActions {
       (song) => song.songId == id,
     );
     var warnings = <String>[];
+    var deviceDeletionPending = false;
     try {
-      warnings = (await dependencies.library.deleteSongInformation(id))
-          .warnings;
+      final result = await dependencies.library.deleteSongInformation(id);
+      warnings = result.warnings;
+      deviceDeletionPending = result.deviceCleanupPending;
     } catch (error) {
       return SongRemovalOutcome(deletionError: error);
     }
@@ -142,7 +179,11 @@ class FrontendActions {
               (song) => song.songId == id,
             ))) {
       try {
-        await dependencies.playback.clearQueue();
+        if (dependencies.deviceMusic != null) {
+          await dependencies.playback.refreshRemote();
+        } else {
+          await dependencies.playback.clearQueue();
+        }
       } catch (error) {
         cleanupError = error;
       }
@@ -168,6 +209,9 @@ class FrontendActions {
       cleanupError: cleanupError,
       refreshError: refreshError,
       warnings: warnings,
+      physicalDeleted:
+          dependencies.deviceMusic != null && !deviceDeletionPending,
+      deviceDeletionPending: deviceDeletionPending,
     );
   }
 
@@ -217,8 +261,7 @@ class _ApplicationBindingState extends State<ApplicationBinding> {
 
   @override
   void dispose() {
-    actions.active = false;
-    ++actions.selectionGeneration;
+    actions.dispose();
     super.dispose();
   }
 

@@ -68,6 +68,48 @@ class LocalMusicRepository {
     (h) => h.toMap(),
   );
 
+  /// Validate before writing; SQLite enforces IDs and relationships atomically.
+  Future<void> replaceDeviceSnapshot(Map<String, Object?> snapshot) async {
+    List<DataMap> rows(String table) => (snapshot[table] as List)
+        .map((v) => Map<String, Object?>.from(v as Map))
+        .toList();
+    final songRows = rows('SONG').map(Song.fromMap).toList();
+    final playlistRows = rows('PLAYLIST').map(Playlist.fromMap).toList();
+    final entryRows = rows('PLAYLIST_ENTRY')
+        .map(PlaylistEntry.fromMap)
+        .toList();
+    final historyRows = rows('LISTENING_HISTORY')
+        .map(ListeningHistory.fromMap)
+        .toList();
+    if (songRows.any(
+      (s) => s.filePath != 'device:///${s.songId}' || s.durationMs < 0,
+    )) {
+      throw StateError('Invalid device library');
+    }
+    await transaction((tx) async {
+      for (final table in [
+        'PLAYLIST_ENTRY',
+        'LISTENING_HISTORY',
+        'PLAYLIST',
+        'SONG',
+      ]) {
+        await tx._db.delete(table);
+      }
+      for (final row in songRows) {
+        await tx.songs.insert(row);
+      }
+      for (final row in playlistRows) {
+        await tx.playlists.insert(row);
+      }
+      for (final row in entryRows) {
+        await tx.entries.insert(row);
+      }
+      for (final row in historyRows) {
+        await tx.history.insert(row);
+      }
+    });
+  }
+
   Future<List<Song>> getSongs() => songs.list();
   Future<List<Playlist>> getPlaylists() => playlists.list();
 

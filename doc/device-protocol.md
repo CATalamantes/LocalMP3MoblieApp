@@ -1,3 +1,11 @@
+# Current Windows/device contract
+
+The approved implementation now lives in this app and the separate hardware repository. See [the current protocol](../../Hardward/docs/protocol.md) and [deployment/enrollment](../../Hardward/docs/deployment.md). Production Windows adapters use passkey-authenticated BlueZ bonding for BLE and pinned HTTPS plus a bearer token for Wi-Fi. Device music uses the existing four-table schema and transactional cache replacement. Physical acceptance remains pending.
+
+The earlier proposal below is retained as historical design context. Its production-unavailable, button/OLED enrollment, undecided protocol and transfer notes are superseded by the current contract. Deferred recording/download operations are not advertised by the device.
+
+---
+
 # Flutter–Radxa communication contract — proposal v1
 
 This document guides a future Linux-side implementation. No Radxa server, production BLE adapter, certificate verifier, or credential-provisioning implementation is present or validated in this repository. The executable Flutter codec is a **proposal**, not evidence that hardware implements these messages.

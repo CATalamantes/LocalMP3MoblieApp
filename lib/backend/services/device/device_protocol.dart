@@ -2,7 +2,7 @@ import '../../models/device_models.dart';
 import 'device_contracts.dart';
 import 'json_http_client.dart';
 
-/// Proposal v1 codec only. This is not an agreed or authenticated Radxa protocol.
+/// Version-1 codec shared with the device backend; transport establishes trust.
 class DeviceProtocol {
   static const version = 1;
   static Map<String, Object?> request(
@@ -46,6 +46,8 @@ class DeviceProtocol {
         'identity_mismatch' => DeviceFailureKind.identity,
         'unsupported' => DeviceFailureKind.unsupported,
         'unavailable' => DeviceFailureKind.unavailable,
+        'invalid_input' => DeviceFailureKind.invalidInput,
+        'cleanup_pending' || 'recovery_required' => DeviceFailureKind.storage,
         'transient' => DeviceFailureKind.transient,
         _ => DeviceFailureKind.protocol,
       };

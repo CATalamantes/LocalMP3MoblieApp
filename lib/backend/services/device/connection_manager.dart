@@ -17,8 +17,10 @@ class ConnectionManager extends ChangeNotifier {
   ConnectionManager.production({
     required this.settings,
     required this.credentials,
-  }) : _wifi = null,
-       _ble = null,
+    DeviceTransport? wifiTransport,
+    DeviceTransport? bleTransport,
+  }) : _wifi = wifiTransport,
+       _ble = bleTransport,
        _waitForRetry = _wait,
        testOnly = false;
 
@@ -43,6 +45,9 @@ class ConnectionManager extends ChangeNotifier {
   );
   ConnectionSnapshot get snapshot => _snapshot;
   DeviceTransport? _active;
+  Stream<Object?>? get deviceEvents => _active is DeviceEventTransport
+      ? (_active as DeviceEventTransport).deviceEvents
+      : null;
   DeviceSettings? _savedSession;
   DeviceCredentials? _secretSession;
   String? get connectedDeviceId =>
@@ -51,6 +56,8 @@ class ConnectionManager extends ChangeNotifier {
   RequestCancellation? _operation;
   int _generation = 0;
   bool _disposed = false;
+  bool _manualDisconnect = false;
+  bool get automaticReconnectAllowed => !_manualDisconnect;
 
   bool _current(int generation) => !_disposed && generation == _generation;
   void _publish(ConnectionSnapshot snapshot, int generation) {
@@ -65,6 +72,7 @@ class ConnectionManager extends ChangeNotifier {
     bool automatic = true,
   }) async {
     if (_disposed) throw const DeviceFailure(DeviceFailureKind.cancelled);
+    _manualDisconnect = false;
     _operation?.cancel();
     final generation = ++_generation;
     final cancellation = _operation = RequestCancellation();
@@ -72,8 +80,8 @@ class ConnectionManager extends ChangeNotifier {
     _active = null;
     _savedSession = null;
     _secretSession = null;
-    // No future or injected test outcome can enable a production connection.
-    if (!testOnly || _wifi == null) {
+    // Unconfigured platforms stay unavailable. Test sessions keep their provenance.
+    if (_wifi == null) {
       _publish(
         const ConnectionSnapshot(
           ConnectionPhase.unavailable,
@@ -177,7 +185,7 @@ class ConnectionManager extends ChangeNotifier {
           ConnectionSnapshot(
             ConnectionPhase.authenticated,
             transport: _active!.kind,
-            testOnly: true,
+            testOnly: testOnly,
           ),
           generation,
         );
@@ -215,6 +223,7 @@ class ConnectionManager extends ChangeNotifier {
           credential != null &&
           current.deviceId == saved.deviceId &&
           current.baseUri == saved.baseUri &&
+          current.bleDiscoveryId == saved.bleDiscoveryId &&
           current.autoReconnect == saved.autoReconnect &&
           credential.deviceId == secret.deviceId &&
           credential.credential == secret.credential &&
@@ -260,7 +269,7 @@ class ConnectionManager extends ChangeNotifier {
     RequestCancellation? cancellation,
   }) async {
     final transport = _active;
-    if (!testOnly || transport == null) {
+    if (transport == null) {
       throw const DeviceFailure(DeviceFailureKind.unavailable);
     }
     if (!transport.supports(operation) ||
@@ -328,6 +337,7 @@ class ConnectionManager extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
+    _manualDisconnect = true;
     _operation?.cancel();
     final generation = ++_generation;
     final active = _active;

@@ -135,11 +135,17 @@ class _SongInformationEditorState extends State<SongInformationEditor> {
                 spacing: 8,
                 children: [
                   TextButton(
-                    onPressed: _pending ? null : _pick,
+                    onPressed:
+                        _pending ||
+                            widget.actions.dependencies.deviceMusic != null
+                        ? null
+                        : _pick,
                     child: const Text('Choose artwork'),
                   ),
                   TextButton(
-                    onPressed: _pending
+                    onPressed:
+                        _pending ||
+                            widget.actions.dependencies.deviceMusic != null
                         ? null
                         : () => setState(() {
                             _replacement = null;

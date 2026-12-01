@@ -1,9 +1,13 @@
 import 'controllers/device_controller.dart';
+import 'services/device/platform_device.dart';
+import 'services/device/platform_device_adapters.dart';
+import 'services/device/device_music_service.dart';
 
 import 'package:flutter/foundation.dart';
 
 import 'controllers/library_controller.dart';
 import 'controllers/playlist_controller.dart';
+import 'controllers/device_playlist_controller.dart';
 import 'controllers/lyrics_controller.dart';
 import 'controllers/statistics_controller.dart';
 import 'controllers/playback_controller.dart';
@@ -43,11 +47,25 @@ class AppDependencies {
   final AudioService? audio;
   final DevelopmentAudioRegistration developmentAudio;
   final ArtworkService artwork;
-  late final library = LibraryController(music, artwork: artwork);
-  late final playlists = PlaylistController(music);
-  late final lyrics = LyricsController(music);
+  PlatformDeviceAdapters? adapters;
+  late final DeviceMusicService? deviceMusic = adapters == null
+      ? null
+      : DeviceMusicService(radxa, connections, music);
+  late final library = LibraryController(
+    music,
+    artwork: artwork,
+    remote: deviceMusic,
+  );
+  late final PlaylistController playlists = deviceMusic == null
+      ? PlaylistController(music)
+      : DevicePlaylistController(music, deviceMusic!);
+  late final lyrics = LyricsController(music, remote: deviceMusic);
   late final statistics = StatisticsController(music);
-  late final playback = PlaybackController(music, audio: audio);
+  late final playback = PlaybackController(
+    music,
+    audio: audio,
+    remote: deviceMusic,
+  );
   late final radxa =
       _providedDevice?.client ?? RadxaClient.production(connections);
   final DeviceController? _providedDevice;
@@ -94,15 +112,24 @@ class AppDependencies {
   }) async {
     final local = database ?? await createPlatformDatabase();
     final repository = LocalMusicRepository(await local.open());
+    final nativeWindows =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+    final platformAdapters = nativeWindows ? createDeviceAdapters() : null;
     final registration = await DevelopmentAudioRegistrar(repository)
-        .register(enabled: developmentAudioEnabled);
-    final settings = MobileDeviceSettingsStore();
-    final credentials = MobileCredentialStore();
+        .register(enabled: developmentAudioEnabled && !nativeWindows);
+    final settings = nativeWindows
+        ? WindowsDeviceSettingsStore()
+        : MobileDeviceSettingsStore();
+    final credentials = nativeWindows
+        ? WindowsCredentialStore()
+        : MobileCredentialStore();
     final connections = ConnectionManager.production(
       settings: settings,
       credentials: credentials,
+      wifiTransport: platformAdapters?.wifi,
+      bleTransport: platformAdapters?.ble,
     );
-    // The production manager remains unavailable even if a dev HTTP probe works.
+    // Only platform adapters establish device sessions; a dev HTTP probe grants no trust.
     final dependencies = AppDependencies._(
       local,
       repository,
@@ -111,15 +138,21 @@ class AppDependencies {
         settings: settings,
         credentials: credentials,
         disconnect: connections.disconnect,
+        bondingAdapter: platformAdapters?.bonding,
+        discoveryAdapter: platformAdapters?.discovery,
+        identityVerifier: platformAdapters?.verifier,
       ),
       httpConfiguration == null
           ? null
           : JsonHttpClient(configuration: httpConfiguration),
-      enableLocalPlayback ? audioService ?? LocalAudioService() : null,
+      enableLocalPlayback && !nativeWindows
+          ? audioService ?? LocalAudioService()
+          : null,
       registration,
       null,
       artworkService,
     );
+    dependencies.adapters = platformAdapters;
     // Device/storage availability never prevents the offline application opening.
     try {
       await dependencies.device.loadSavedDevice();
@@ -138,6 +171,8 @@ class AppDependencies {
     statistics.dispose();
     await device.close();
     await playback.close();
+    await deviceMusic?.close();
+    await adapters?.close();
     await artwork.pendingOperations;
     http?.close();
     await database.close();

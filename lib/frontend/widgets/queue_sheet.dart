@@ -51,6 +51,11 @@ class LiveQueueSheet extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 const Text('Queue', style: headingStyle),
+                if (data.queueReadOnly)
+                  const Text(
+                    'BLE shows the current track. Connect over Wi-Fi to view and edit the full queue.',
+                    style: mutedStyle,
+                  ),
                 const Text(
                   'Select an occurrence. Existing play intent is preserved. Edit upcoming occurrences using drag or move buttons.',
                   style: mutedStyle,
@@ -86,7 +91,9 @@ class LiveQueueSheet extends StatelessWidget {
                         SongRow(
                           key: ValueKey('queue-occurrence-$index'),
                           song: song,
-                          onTap: () => act(() => controller.selectAt(index)),
+                          onTap: data.queueReadOnly
+                              ? null
+                              : () => act(() => controller.selectAt(index)),
                           trailing: IconButton(
                             tooltip: 'Select queue occurrence ${index + 1}',
                             icon: Icon(
@@ -94,8 +101,9 @@ class LiveQueueSheet extends StatelessWidget {
                                   ? Icons.radio_button_checked
                                   : Icons.play_arrow,
                             ),
-                            onPressed: () =>
-                                act(() => controller.selectAt(index)),
+                            onPressed: data.queueReadOnly
+                                ? null
+                                : () => act(() => controller.selectAt(index)),
                           ),
                         ),
                         if (upcoming)

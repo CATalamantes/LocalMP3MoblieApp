@@ -1,4 +1,6 @@
 import '../models/music_models.dart';
+import '../models/device_models.dart';
+import '../services/device/device_music_service.dart';
 import '../services/database/local_music_repository.dart';
 import 'controller_state.dart';
 
@@ -9,8 +11,9 @@ class LyricsData {
 }
 
 class LyricsController extends MusicController<LyricsData> {
-  LyricsController(this.repository) : super(const LyricsData());
+  LyricsController(this.repository, {this.remote}) : super(const LyricsData());
   final LocalMusicRepository repository;
+  final DeviceMusicService? remote;
   @override
   bool isEmpty(LyricsData data) => data.song == null || data.lyricsText == null;
 
@@ -36,6 +39,16 @@ class LyricsController extends MusicController<LyricsData> {
   Future<void> clearManualLyrics(String songId) => _save(songId, null);
 
   Future<void> _save(String songId, String? text) => execute(() async {
+    if (remote != null) {
+      await remote!.mutate(DeviceOperation.saveSong, {
+        'song_id': songId,
+        'lyrics_text': text,
+      });
+      return ControllerResult(
+        LyricsData(song: await _song(repository, songId)),
+        null,
+      );
+    }
     final song = await repository.transaction((tx) async {
       await _song(tx, songId);
       await tx.updateLyrics(songId, text);

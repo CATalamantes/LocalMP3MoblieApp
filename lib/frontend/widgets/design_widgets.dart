@@ -650,7 +650,9 @@ class SongRow extends StatelessWidget {
                         ? 'Remove song?'
                         : 'Remove playlist entry?',
                     message: occurrence == null
-                        ? 'Delete this song record, its history and playlist entries? The physical audio file is preserved. A queue containing this song will be stopped and cleared.'
+                        ? actions.dependencies.deviceMusic != null
+                              ? 'Permanently delete this audio file from the Radxa, along with its song record, history and playlist occurrences?'
+                              : 'Delete this song record, its history and playlist entries? The physical audio file is preserved. A queue containing this song will be stopped and cleared.'
                         : 'Remove only this occurrence? Other occurrences and the song are preserved.',
                     action: 'Remove',
                     onConfirm: () async {
@@ -731,7 +733,7 @@ class PlaybackControls extends StatelessWidget {
     final canOperate =
         actions != null &&
         playback?.selectedSong != null &&
-        playback?.capability == PlaybackCapability.local &&
+        playback?.capability != PlaybackCapability.unavailable &&
         !data!.playbackBusy;
     final canSeek = canOperate && duration != null && duration > Duration.zero;
     return Column(
@@ -913,7 +915,8 @@ class MiniPlayer extends StatelessWidget {
                   onPressed:
                       data?.song == null ||
                           data!.playbackBusy ||
-                          data.playback?.capability != PlaybackCapability.local
+                          data.playback?.capability ==
+                              PlaybackCapability.unavailable
                       ? null
                       : () => actions!.quietly(
                           data.playback!.isPlaying

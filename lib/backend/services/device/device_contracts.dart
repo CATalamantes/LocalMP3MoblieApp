@@ -47,21 +47,25 @@ class DeviceSettings {
     required this.deviceId,
     required this.baseUri,
     this.autoReconnect = true,
+    this.bleDiscoveryId,
   });
   final String deviceId;
   final Uri baseUri;
   final bool autoReconnect;
+  final String? bleDiscoveryId;
 
   Map<String, Object?> toMap() => {
     'deviceId': deviceId,
     'baseUri': baseUri.toString(),
     'autoReconnect': autoReconnect,
+    if (bleDiscoveryId != null) 'bleDiscoveryId': bleDiscoveryId,
   };
 
   factory DeviceSettings.fromMap(Map<String, Object?> map) => DeviceSettings(
     deviceId: map['deviceId'] as String,
     baseUri: Uri.parse(map['baseUri'] as String),
     autoReconnect: map['autoReconnect'] as bool,
+    bleDiscoveryId: map['bleDiscoveryId'] as String?,
   );
 }
 
@@ -143,6 +147,10 @@ abstract interface class DeviceTransport {
     RequestCancellation cancellation,
   );
   Future<void> disconnect();
+}
+
+abstract interface class DeviceEventTransport {
+  Stream<Object?> get deviceEvents;
 }
 
 enum ConnectionPhase {

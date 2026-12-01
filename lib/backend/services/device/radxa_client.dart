@@ -51,9 +51,8 @@ class RadxaClient {
   void _authorized() {
     if (_disposed) throw const DeviceFailure(DeviceFailureKind.cancelled);
     // No capability switch promotes test connections into production trust.
-    if (!testOnly ||
-        !connections.testOnly ||
-        !connections.snapshot.testOnly ||
+    if (testOnly != connections.testOnly ||
+        testOnly != connections.snapshot.testOnly ||
         connections.snapshot.phase != ConnectionPhase.authenticated) {
       throw const DeviceFailure(DeviceFailureKind.unavailable);
     }
@@ -193,6 +192,11 @@ class RadxaClient {
       throw DeviceCommandFailure(failure.kind, outcomeUnknown: true);
     }
   }
+
+  Future<Object?> command(
+    DeviceOperation operation, [
+    Map<String, Object?> payload = const {},
+  ]) => _send(operation, payload);
 
   Future<void> play({String? songId}) {
     if (songId != null) _identifier(songId);

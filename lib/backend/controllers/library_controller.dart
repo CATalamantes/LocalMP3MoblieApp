@@ -1,4 +1,6 @@
 import '../models/music_models.dart';
+import '../models/device_models.dart';
+import '../services/device/device_music_service.dart';
 import '../services/database/local_music_repository.dart';
 import '../services/artwork/artwork_service.dart';
 import 'controller_state.dart';
@@ -66,8 +68,11 @@ class SongSaveResult {
 }
 
 class SongDeleteResult {
-  SongDeleteResult(Iterable<String> warnings)
-    : warnings = List.unmodifiable(warnings);
+  final bool deviceCleanupPending;
+  SongDeleteResult(
+    Iterable<String> warnings, {
+    this.deviceCleanupPending = false,
+  }) : warnings = List.unmodifiable(warnings);
   final List<String> warnings;
 }
 
@@ -76,10 +81,12 @@ class LibraryController extends MusicController<LibraryData> {
     this.repository, {
     DateTime Function()? clock,
     ArtworkService? artwork,
+    this.remote,
   }) : _clock = clock ?? DateTime.now,
        artwork = artwork ?? ArtworkService(),
        super(LibraryData());
   final LocalMusicRepository repository;
+  final DeviceMusicService? remote;
   final DateTime Function() _clock;
   final ArtworkService artwork;
   final Set<String> _pendingCleanup = {};
@@ -180,6 +187,28 @@ class LibraryController extends MusicController<LibraryData> {
     String songId,
     SongMetadataUpdate update,
   ) => execute(() async {
+    if (remote != null) {
+      if (update.replacementArtwork != null ||
+          update.artworkPath != null ||
+          update.clearArtwork ||
+          update.durationMs != null ||
+          update.audioFormat != null) {
+        throw const ControllerFailure(
+          ControllerFailureKind.unavailable,
+          'Device artwork transfers and format edits are unavailable.',
+        );
+      }
+      await remote!.mutate(DeviceOperation.saveSong, {
+        'song_id': songId,
+        if (update.title != null) 'title': requireName(update.title!),
+        if (update.artistName != null) 'artist_name': update.artistName,
+      });
+      final song = (await repository.songs.find(songId))!;
+      return ControllerResult(
+        await _read(selected: song),
+        SongSaveResult(song, []),
+      );
+    }
     return artwork.exclusive(() async {
       ensureActive();
       requireIdentifier(songId);
@@ -256,25 +285,40 @@ class LibraryController extends MusicController<LibraryData> {
 
   Future<void> removeSong(String songId) =>
       deleteSongInformation(songId).then<void>((_) {});
-  Future<SongDeleteResult> deleteSongInformation(String songId) =>
-      execute(() async {
-        return artwork.exclusive(() async {
-          ensureActive();
-          requireIdentifier(songId);
-          final old = await repository.songs.find(songId);
-          await repository.deleteSongAndNormalize(songId, _clock().toUtc());
-          final warnings = <String>[];
-          await _cleanup(old?.artworkPath, warnings);
-          LibraryData data;
-          try {
-            data = await _read();
-          } catch (_) {
-            warnings.add('Song removed. Refresh to reload saved data.');
-            data = LibraryData(
-              songs: state.data.songs.where((s) => s.songId != songId),
-            );
-          }
-          return ControllerResult(data, SongDeleteResult(warnings));
-        });
-      }, mutation: true);
+  Future<SongDeleteResult> deleteSongInformation(String songId) => execute(
+    () async {
+      if (remote != null) {
+        try {
+          await remote!.mutate(DeviceOperation.removeFile, {'file_id': songId});
+          return ControllerResult(await _read(), SongDeleteResult([]));
+        } on DeviceCleanupPending {
+          return ControllerResult(
+            await _read(),
+            SongDeleteResult([
+              'Library removal committed; final physical file cleanup will be retried on the Radxa.',
+            ], deviceCleanupPending: true),
+          );
+        }
+      }
+      return artwork.exclusive(() async {
+        ensureActive();
+        requireIdentifier(songId);
+        final old = await repository.songs.find(songId);
+        await repository.deleteSongAndNormalize(songId, _clock().toUtc());
+        final warnings = <String>[];
+        await _cleanup(old?.artworkPath, warnings);
+        LibraryData data;
+        try {
+          data = await _read();
+        } catch (_) {
+          warnings.add('Song removed. Refresh to reload saved data.');
+          data = LibraryData(
+            songs: state.data.songs.where((s) => s.songId != songId),
+          );
+        }
+        return ControllerResult(data, SongDeleteResult(warnings));
+      });
+    },
+    mutation: true,
+  );
 }

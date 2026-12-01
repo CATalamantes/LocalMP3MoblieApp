@@ -4,15 +4,18 @@ import '../../models/device_models.dart';
 import 'device_contracts.dart';
 import 'json_http_client.dart';
 
-/// Real BLE, secured provisioning and independent verification are not supplied.
+/// Coordinates platform enrollment and commits credentials only after verification.
 class PairingService {
   PairingService.production({
     required this.settings,
     required this.credentials,
     this.disconnect,
-  }) : _bonding = null,
-       _verifier = null,
-       _discovery = null,
+    BondingProvisioningAdapter? bondingAdapter,
+    IdentityAuthorizationVerifier? identityVerifier,
+    DeviceDiscoveryAdapter? discoveryAdapter,
+  }) : _bonding = bondingAdapter,
+       _verifier = identityVerifier,
+       _discovery = discoveryAdapter,
        _clock = DateTime.now,
        testOnly = false;
 
@@ -102,7 +105,7 @@ class PairingService {
 
   Future<List<NearbyDevice>> discover() async {
     if (_disposed) throw const DeviceFailure(DeviceFailureKind.cancelled);
-    if (!testOnly || _discovery == null || _busy) {
+    if (_discovery == null || _busy) {
       throw const DeviceFailure(DeviceFailureKind.unavailable);
     }
     cancel();
@@ -115,7 +118,7 @@ class PairingService {
 
   Future<void> pair(String deviceId, String passkey) async {
     if (_disposed) throw const DeviceFailure(DeviceFailureKind.cancelled);
-    if (!testOnly || _bonding == null || _verifier == null || _busy) {
+    if (_bonding == null || _verifier == null || _busy) {
       throw const DeviceFailure(DeviceFailureKind.unavailable);
     }
     cancel();
@@ -129,15 +132,18 @@ class PairingService {
         throw const DeviceFailure(DeviceFailureKind.untrusted);
       }
       _check(generation);
-      if (deviceId.isEmpty || !RegExp(r'^\d{6}$').hasMatch(passkey)) {
+      if (deviceId.isEmpty ||
+          (testOnly && !RegExp(r'^\d{6}$').hasMatch(passkey))) {
         throw const DeviceFailure(DeviceFailureKind.authorization);
       }
-      final window = await _await(
-        _bonding.inspectPairingWindow(deviceId, cancellation),
-        cancellation,
-      );
+      final window = !testOnly
+          ? null
+          : await _await(
+              _bonding.inspectPairingWindow(deviceId, cancellation),
+              cancellation,
+            );
       _check(generation);
-      if (window == null || !window.isOpenAt(_clock())) {
+      if (testOnly && (window == null || !window.isOpenAt(_clock()))) {
         throw const DeviceFailure(DeviceFailureKind.unavailable);
       }
       final result = await _await(
@@ -149,10 +155,10 @@ class PairingService {
         cancellation,
       );
       _check(generation);
-      if (!window.isOpenAt(_clock())) {
+      if (testOnly && !window!.isOpenAt(_clock())) {
         throw const DeviceFailure(DeviceFailureKind.unavailable);
       }
-      if (result.deviceId != deviceId ||
+      if ((testOnly && result.deviceId != deviceId) ||
           result.credential.isEmpty ||
           result.pinnedIdentity.isEmpty ||
           result.baseUri.scheme != 'https') {
@@ -166,21 +172,25 @@ class PairingService {
       _check(generation);
       final commit = _writes.then((_) async {
         _check(generation);
-        if (!window.isOpenAt(_clock())) {
+        if (testOnly && !window!.isOpenAt(_clock())) {
           throw const DeviceFailure(DeviceFailureKind.unavailable);
         }
         try {
           // Writes cannot be abandoned: forget/close drain them before clearing.
           await credentials.write(
             DeviceCredentials(
-              deviceId: deviceId,
+              deviceId: result.deviceId,
               credential: result.credential,
               pinnedIdentity: result.pinnedIdentity,
             ),
           );
           _check(generation);
           await settings.write(
-            DeviceSettings(deviceId: deviceId, baseUri: result.baseUri),
+            DeviceSettings(
+              deviceId: result.deviceId,
+              baseUri: result.baseUri,
+              bleDiscoveryId: testOnly ? null : deviceId,
+            ),
           );
           _check(generation);
         } catch (error) {

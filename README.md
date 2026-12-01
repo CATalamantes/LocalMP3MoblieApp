@@ -1,3 +1,15 @@
+> Tests are local-only: `test/` is excluded from Git and remains on the development computer. Test commands and results below describe that local checkout; a fresh clone does not include the test files. Application builds do not require them.
+
+# Native Windows / physical Radxa integration
+
+The native Windows target uses the existing UI/controllers with a device-owned music library and playback. Uploads/downloads remain deferred. Web keeps local development playback; iOS is preserved but physical integration on iOS is not verified.
+
+Run `flutter pub get`, then `flutter run -d windows`. If this terminal lacks symlink privileges (error 1314), run `powershell -ExecutionPolicy Bypass -File tool/prepare_windows_plugins.ps1` before building. This creates junctions only in ignored generated plugin directories; Developer Mode and administrator access are not required for that workaround. The standard Windows runner is retained. A compiler compatibility define is scoped to bluetooth_low_energy_windows 6.2.1 for the installed MSVC 14.51 coroutine deprecation diagnostic.
+
+The hardware repository's [deployment instructions](../Hardward/docs/deployment.md) cover private configuration, services, secure first enrollment and physical acceptance. [Verification](doc/device-integration-report.md) distinguishes local automated tests from hardware checks. No Radxa deployment has been performed.
+
+---
+
 # MP3 Controller
 
 Flutter/Dart companion application for a standalone Radxa MP3 player. Development follows MVC and one reviewed increment at a time.

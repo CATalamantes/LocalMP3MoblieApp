@@ -78,3 +78,44 @@ class MobileCredentialStore implements CredentialStore {
     await _storage.delete(key: _key);
   }
 }
+
+/// Windows has its own credential namespace; browser stores remain forbidden.
+class WindowsDeviceSettingsStore implements DeviceSettingsStore {
+  final _preferences = SharedPreferencesAsync();
+  static const _key = 'cta2000.windows.trusted-device.settings.v1';
+  @override
+  Future<DeviceSettings?> read() async {
+    final v = await _preferences.getString(_key);
+    return v == null
+        ? null
+        : DeviceSettings.fromMap(
+            Map<String, Object?>.from(jsonDecode(v) as Map),
+          );
+  }
+
+  @override
+  Future<void> write(DeviceSettings value) =>
+      _preferences.setString(_key, jsonEncode(value.toMap()));
+  @override
+  Future<void> clear() => _preferences.remove(_key);
+}
+
+class WindowsCredentialStore implements CredentialStore {
+  final _storage = const FlutterSecureStorage();
+  static const _key = 'cta2000.windows.trusted-device.credentials.v1';
+  @override
+  Future<DeviceCredentials?> read() async {
+    final v = await _storage.read(key: _key);
+    return v == null
+        ? null
+        : DeviceCredentials.fromMap(
+            Map<String, Object?>.from(jsonDecode(v) as Map),
+          );
+  }
+
+  @override
+  Future<void> write(DeviceCredentials value) =>
+      _storage.write(key: _key, value: jsonEncode(value.toMap()));
+  @override
+  Future<void> clear() => _storage.delete(key: _key);
+}

@@ -268,7 +268,7 @@ class DeviceController extends MusicController<DeviceData> {
       (request) async {
         final saved = await pairing.loadSavedDevice();
         _check(request);
-        await connections.reconnect(automatic: automatic);
+        await connections.reconnect(automatic: automatic, operation: 'status');
         _check(request);
         final snapshot = connections.snapshot;
         _rememberSecurity(snapshot.failure);

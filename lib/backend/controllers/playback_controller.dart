@@ -1,11 +1,16 @@
 import 'dart:async';
 
+import '../services/device/device_music_service.dart';
+import '../services/device/device_protocol.dart';
+import '../services/device/device_contracts.dart';
+import '../models/device_models.dart';
+
 import '../models/music_models.dart';
 import '../services/audio/audio_service.dart';
 import '../services/database/local_music_repository.dart';
 import 'controller_state.dart';
 
-enum PlaybackCapability { unavailable, local }
+enum PlaybackCapability { unavailable, local, remote }
 
 class QueueOccurrence {
   const QueueOccurrence(this.id, {this.manual = false});
@@ -40,11 +45,14 @@ class PlaybackData {
     this.capability = PlaybackCapability.unavailable,
     Iterable<QueueOccurrence> occurrences = const [],
     this.revision = 0,
+    this.queueTruncated = false,
+    this.queueReadOnly = false,
   }) : queue = List.unmodifiable(queue),
        occurrences = List.unmodifiable(occurrences);
   final List<Song> queue;
   final List<QueueOccurrence> occurrences;
   final int revision;
+  final bool queueTruncated, queueReadOnly;
   final int? queueIndex;
   Song? get selectedSong => queueIndex == null ? null : queue[queueIndex!];
   final AudioSnapshot audio;
@@ -61,6 +69,7 @@ class PlaybackController extends MusicController<PlaybackData> {
   PlaybackController(
     this.repository, {
     AudioService? audio,
+    this.remote,
     this.continuousPlayback = true,
   }) : _audio = audio,
        super(
@@ -71,8 +80,113 @@ class PlaybackController extends MusicController<PlaybackData> {
          ),
        ) {
     _subscription = audio?.events.listen(_onAudio);
+    if (remote != null) {
+      _remoteSubscription = remote!.playbackEvents.listen(
+        (value) async {
+          try {
+            final data = await _remoteData(value);
+            if (!_audioDisposed) {
+              _prepared = data;
+              publishEventData(data);
+            }
+          } catch (_) {
+            /* Malformed updates do not replace the last confirmed state. */
+          }
+        },
+        onError: (Object error) {
+          if (!_audioDisposed) {
+            publishEventData(
+              _prepared,
+              failure: const ControllerFailure(
+                ControllerFailureKind.unavailable,
+                'Device playback state unavailable; reconnect to refresh.',
+              ),
+            );
+          }
+        },
+      );
+      remote!.start();
+    }
   }
   final LocalMusicRepository repository;
+  final DeviceMusicService? remote;
+  StreamSubscription<Map<String, Object?>>? _remoteSubscription;
+  Future<PlaybackData> _remoteData(Map<String, Object?> value) async {
+    final queue = (value['queue'] as List)
+        .map((v) => DeviceProtocol.object(v))
+        .toList();
+    final songs = await Future.wait(
+      queue.map((v) async {
+        final id = v['song_id'] as String;
+        final cached = await repository.songs.find(id);
+        if (cached != null) return cached;
+        final current = value['current_song'];
+        if (current is Map<String, Object?> && current['song_id'] == id) {
+          return Song.fromMap(current);
+        }
+        return _song(id);
+      }),
+    );
+    final index = value['queue_index'] as int?;
+    if (index != null && (index < 0 || index >= songs.length)) {
+      DeviceProtocol.fail();
+    }
+    final phase = value['phase'] as String;
+    return PlaybackData(
+      queue: songs,
+      queueIndex: index,
+      occurrences: queue.map(
+        (v) => QueueOccurrence(
+          v['occurrence_id'] as String,
+          manual: v['manual'] == true,
+        ),
+      ),
+      revision: value['queue_revision'] as int,
+      capability: PlaybackCapability.remote,
+      queueTruncated: value['queue_truncated'] == true,
+      queueReadOnly: value['queue_read_only'] == true,
+      playIntent: phase == 'playing',
+      audio: AudioSnapshot(
+        songId: value['song_id'] as String?,
+        phase: switch (phase) {
+          'playing' || 'paused' || 'ready' => AudioPhase.ready,
+          'loading' => AudioPhase.loading,
+          'buffering' => AudioPhase.buffering,
+          'completed' => AudioPhase.completed,
+          'error' => AudioPhase.error,
+          _ => AudioPhase.idle,
+        },
+        playing: phase == 'playing',
+        position: Duration(milliseconds: (value['position_ms'] as int?) ?? 0),
+        duration: value['duration_ms'] == null
+            ? null
+            : Duration(milliseconds: value['duration_ms'] as int),
+        error: phase == 'error'
+            ? const AudioFailure(
+                AudioFailureKind.playback,
+                'Device playback failed.',
+              )
+            : null,
+      ),
+    );
+  }
+
+  Future<void> _remoteAction(
+    DeviceOperation op, [
+    Map<String, Object?> payload = const {},
+  ]) => execute(() async {
+    await remote!.command(op, payload);
+    final data = await _remoteData(await remote!.playback());
+    _prepared = data;
+    return ControllerResult(data, null);
+  }, mutation: true);
+  Future<void> refreshRemote() async {
+    if (remote == null) return;
+    final data = await _remoteData(await remote!.playback());
+    _prepared = data;
+    changeData(data);
+  }
+
   final AudioService? _audio;
   final bool continuousPlayback;
   StreamSubscription<AudioSnapshot>? _subscription;
@@ -229,6 +343,22 @@ class PlaybackController extends MusicController<PlaybackData> {
   }
 
   Future<void> setQueue(List<String> songIds, {int initialIndex = 0}) {
+    if (remote?.connections.snapshot.transport == TransportKind.ble) {
+      if (songIds.isEmpty) return _remoteAction(DeviceOperation.stop);
+      if (initialIndex < 0 || initialIndex >= songIds.length) {
+        return _unavailable();
+      }
+      return _remoteAction(DeviceOperation.play, {
+        'song_id': songIds[initialIndex],
+      });
+    }
+    if (remote != null) {
+      return _remoteAction(DeviceOperation.setQueue, {
+        'song_ids': songIds,
+        'index': initialIndex,
+        'play': false,
+      });
+    }
     if (initialIndex < 0 ||
         (songIds.isEmpty
             ? initialIndex != 0
@@ -291,6 +421,13 @@ class PlaybackController extends MusicController<PlaybackData> {
 
   Future<void> selectSong(String songId) => setQueue([songId]);
   Future<void> clearQueue() {
+    if (remote != null) {
+      return _remoteAction(DeviceOperation.setQueue, {
+        'song_ids': <String>[],
+        'index': 0,
+        'play': false,
+      });
+    }
     ensureActive();
     _occurrences = [];
     ++_revision;
@@ -317,6 +454,12 @@ class PlaybackController extends MusicController<PlaybackData> {
   }
 
   Future<Song> selectAt(int index) {
+    if (remote != null) {
+      return _remoteAction(DeviceOperation.selectQueue, {
+        'index': index,
+        'play': state.data.isPlaying,
+      }).then((_) => state.data.selectedSong!);
+    }
     if (_audio != null) {
       return _selectAudio(
         List.of(_desiredIds),
@@ -350,6 +493,11 @@ class PlaybackController extends MusicController<PlaybackData> {
   Future<Song?> next() => _move(1);
   Future<Song?> previous() => _move(-1);
   Future<Song?> _move(int direction) {
+    if (remote != null) {
+      return _remoteAction(
+        direction > 0 ? DeviceOperation.next : DeviceOperation.previous,
+      ).then((_) => state.data.selectedSong);
+    }
     ensureActive();
     if (_audio != null) {
       if (_desiredIds.isEmpty) return _selectAudio([], null, resetIntent: true);
@@ -367,6 +515,7 @@ class PlaybackController extends MusicController<PlaybackData> {
   }
 
   Future<void> play() {
+    if (remote != null) return _remoteAction(DeviceOperation.play);
     if (_audio == null) return _unavailable();
     ensureActive();
     _intent = true;
@@ -401,6 +550,7 @@ class PlaybackController extends MusicController<PlaybackData> {
 
   Future<void> resume() => play();
   Future<void> pause() {
+    if (remote != null) return _remoteAction(DeviceOperation.pause);
     if (_audio == null) return _unavailable();
     ensureActive();
     _intent = false;
@@ -411,6 +561,7 @@ class PlaybackController extends MusicController<PlaybackData> {
   }
 
   Future<void> stop() {
+    if (remote != null) return _remoteAction(DeviceOperation.stop);
     if (_audio == null) return _unavailable();
     ensureActive();
     _intent = false;
@@ -426,6 +577,11 @@ class PlaybackController extends MusicController<PlaybackData> {
   }
 
   Future<void> seek(Duration position) {
+    if (remote != null) {
+      return _remoteAction(DeviceOperation.seek, {
+        'position_ms': position.inMilliseconds,
+      });
+    }
     if (_audio == null) return _unavailable();
     return execute(() async {
       await _audio.seek(position, _sourceEpoch);
@@ -434,6 +590,9 @@ class PlaybackController extends MusicController<PlaybackData> {
   }
 
   Future<void> setVolume(double level) {
+    if (remote != null) {
+      return _remoteAction(DeviceOperation.setVolume, {'volume': level});
+    }
     if (_audio == null) return _unavailable();
     return execute(() async {
       await _audio.setVolume(level, _sourceEpoch);
@@ -452,6 +611,12 @@ class PlaybackController extends MusicController<PlaybackData> {
   Future<void> playNext(String songId) => _insert(songId, next: true);
   Future<void> addToQueue(String songId) => _insert(songId, next: false);
   Future<void> _insert(String songId, {required bool next}) {
+    if (remote != null) {
+      return _remoteAction(DeviceOperation.queueInsert, {
+        'song_id': songId,
+        'next': next,
+      });
+    }
     ensureActive();
     if (_desiredIds.isEmpty) return setQueue([songId]);
     final epoch = _sourceEpoch;
@@ -499,6 +664,18 @@ class PlaybackController extends MusicController<PlaybackData> {
   }) => _editUpcoming(occurrenceId, finalIndex, revision);
 
   Future<void> _editUpcoming(String id, int? target, int? revision) {
+    if (remote != null) {
+      return _remoteAction(
+        target == null
+            ? DeviceOperation.queueRemove
+            : DeviceOperation.queueMove,
+        {
+          'occurrence_id': id,
+          'revision': revision ?? state.data.revision,
+          'index': ?target,
+        },
+      );
+    }
     ensureActive();
     final epoch = _sourceEpoch;
     return execute(() async {
@@ -573,6 +750,7 @@ class PlaybackController extends MusicController<PlaybackData> {
     ++_sourceEpoch;
     _intent = false;
     _shutdown = () async {
+      await _remoteSubscription?.cancel();
       await _subscription?.cancel();
       await _audio?.dispose();
     }();
