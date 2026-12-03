@@ -69,6 +69,22 @@ class ConnectionManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setUserDisconnected(bool value) async {
+    _manualDisconnect = value;
+    final saved = await settings.read();
+    if (saved != null && saved.userDisconnected != value) {
+      await settings.write(
+        DeviceSettings(
+          deviceId: saved.deviceId,
+          baseUri: saved.baseUri,
+          autoReconnect: saved.autoReconnect,
+          bleDiscoveryId: saved.bleDiscoveryId,
+          userDisconnected: value,
+        ),
+      );
+    }
+  }
+
   Future<void> reconnect({
     String? operation,
     bool largeTransfer = false,
@@ -76,7 +92,8 @@ class ConnectionManager extends ChangeNotifier {
     Uri? endpoint,
   }) async {
     if (_disposed) throw const DeviceFailure(DeviceFailureKind.cancelled);
-    _manualDisconnect = false;
+    final wasManuallyDisconnected = _manualDisconnect;
+    if (!automatic) _manualDisconnect = false;
     _operation?.cancel();
     final generation = ++_generation;
     final cancellation = _operation = RequestCancellation();
@@ -116,7 +133,7 @@ class ConnectionManager extends ChangeNotifier {
           saved.baseUri.scheme != 'https') {
         throw const DeviceFailure(DeviceFailureKind.untrusted);
       }
-      DeviceCredentials secret=storedSecret;
+      DeviceCredentials secret = storedSecret;
       final authenticationSecret = secret.tlsServerName == null
           ? DeviceCredentials(
               deviceId: secret.deviceId,
@@ -135,7 +152,15 @@ class ConnectionManager extends ChangeNotifier {
             );
       List<Uri>? discovered;
       HttpConfiguration(baseUri: candidateSettings.baseUri);
-      if (automatic && !saved.autoReconnect) {
+      if (!automatic && saved.userDisconnected) {
+        await setUserDisconnected(false);
+        if (!_current(generation)) return;
+      }
+      if (automatic &&
+          (!saved.autoReconnect ||
+              saved.userDisconnected ||
+              wasManuallyDisconnected)) {
+        _manualDisconnect = saved.userDisconnected || wasManuallyDisconnected;
         _publish(
           ConnectionSnapshot(ConnectionPhase.disconnected, testOnly: testOnly),
           generation,
@@ -196,8 +221,10 @@ class ConnectionManager extends ChangeNotifier {
         } on DeviceFailure catch (error) {
           if (!_current(generation)) return;
           // Auth/identity errors are terminal: never downgrade security.
-          if(error.kind==DeviceFailureKind.identity && endpoint==null && candidateSettings.baseUri!=saved.baseUri){
-            if(attempt==3)rethrow;
+          if (error.kind == DeviceFailureKind.identity &&
+              endpoint == null &&
+              candidateSettings.baseUri != saved.baseUri) {
+            if (attempt == 3) rethrow;
             continue; // discard an unrelated discovery candidate without saving it
           }
           if (error.kind != DeviceFailureKind.transient) rethrow;
@@ -397,7 +424,6 @@ class ConnectionManager extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
-    _manualDisconnect = true;
     _operation?.cancel();
     final generation = ++_generation;
     final active = _active;

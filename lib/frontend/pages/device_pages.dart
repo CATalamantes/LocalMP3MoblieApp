@@ -1,3 +1,5 @@
+import 'connection_pages.dart';
+
 import 'package:flutter/material.dart';
 
 import '../routes/app_screen.dart';
@@ -175,7 +177,7 @@ class ConnectionsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) =>
       ApplicationScope.of(context)?.dependencies.deviceMusic != null
-      ? const HardwareDevicePanel(screen: AppScreen.connections)
+      ? const ConsumerConnectionsPage()
       : PageBody(
           screen: AppScreen.connections,
           children: [

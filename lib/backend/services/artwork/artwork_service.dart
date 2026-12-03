@@ -1,8 +1,8 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart';
 
 import '../../controllers/controller_state.dart';
 import 'artwork_store.dart';
@@ -20,12 +20,19 @@ class ArtworkDraft {
 }
 
 /// Draft selection never writes. Only stable managed references enter SQLite.
-class ArtworkService {
+class ArtworkService extends ChangeNotifier {
   ArtworkService({ArtworkStore? store, Future<XFile?> Function()? picker})
     : store = store ?? createArtworkStore(),
       _picker = picker ?? _select;
   final ArtworkStore store;
   final Future<XFile?> Function() _picker;
+  Future<Uint8List?> Function(String id)? remoteReader;
+  final Map<String, Future<Uint8List?>> _reads = {};
+  bool _closed = false;
+  void refreshReaders() {
+    if (!_closed) notifyListeners();
+  }
+
   Future<void> _tail = Future.value();
   Future<void> get pendingOperations => _tail;
   static Future<XFile?> _select() => openFile(
@@ -130,7 +137,32 @@ class ArtworkService {
 
   Future<Uint8List?> read(String? reference) async {
     final id = managedId(reference);
-    return id == null ? null : store.read(id);
+    if (id == null) return null;
+    return _reads.putIfAbsent(id, () async {
+      try {
+        final cached = await store.read(id);
+        if (cached != null) return cached;
+        final bytes = await remoteReader?.call(id);
+        if (bytes != null) await cache(reference!, bytes);
+        return bytes;
+      } finally {
+        _reads.remove(id);
+      }
+    });
+  }
+
+  Future<void> cache(String reference, Uint8List bytes) async {
+    final id = managedId(reference);
+    if (id == null) throw const ArtworkFailure('Invalid artwork reference');
+    await validate(ArtworkDraft(bytes));
+    await store.write(id, bytes);
+  }
+
+  @override
+  void dispose() {
+    _closed = true;
+    remoteReader = null;
+    super.dispose();
   }
 
   Future<void> delete(String reference) async {

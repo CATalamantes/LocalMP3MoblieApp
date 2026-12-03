@@ -1,3 +1,7 @@
+import 'dart:convert';
+
+import '../../controllers/controller_state.dart' show newMusicIdentifier;
+
 import 'package:sqflite_common/sqlite_api.dart';
 
 import '../../models/music_models.dart';
@@ -38,6 +42,59 @@ class EntityStore<T> {
 class LocalMusicRepository {
   LocalMusicRepository(this._db);
   final DatabaseExecutor _db;
+
+  String? syncOwner;
+  void Function()? onLocalChange;
+  DatabaseExecutor get executor => _db;
+  Future<void> bindSyncOwner(String owner) async {
+    syncOwner = owner;
+    await _db.delete('SYNC_BASE', where: 'kind=?', whereArgs: ['_scope']);
+    await _db.insert('SYNC_BASE', {
+      'device_id': owner,
+      'kind': '_scope',
+      'entity_id': 'current',
+      'value': 'true',
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<String?> restoreSyncOwner() async {
+    final rows = await _db.query(
+      'SYNC_BASE',
+      where: 'kind = ?',
+      whereArgs: ['_scope'],
+      limit: 1,
+    );
+    return syncOwner = rows.isEmpty ? null : rows.first['device_id'] as String;
+  }
+
+  Future<Map<String, Map<String, Object?>>> editableEntities() async {
+    final result = <String, Map<String, Object?>>{};
+    for (final row in await _db.query('SONG')) {
+      result['song:${row['song_id']}'] = {
+        for (final key in [
+          'title',
+          'artist_name',
+          'lyrics_text',
+          'artwork_path',
+        ])
+          key: row[key],
+      };
+    }
+    for (final row in await _db.query('PLAYLIST')) {
+      result['playlist:${row['playlist_id']}'] = {
+        'name': row['name'],
+        'description': row['description'],
+        'entries': (await getEntries(row['playlist_id'] as String))
+            .map((e) => e.toMap())
+            .toList(),
+      };
+    }
+    return result;
+  }
+
+  Future<int> pendingCount() async =>
+      (await _db.rawQuery('SELECT COUNT(*) AS n FROM SYNC_OUTBOX')).single['n']
+          as int;
 
   late final songs = EntityStore<Song>(
     _db,
@@ -107,7 +164,7 @@ class LocalMusicRepository {
       for (final row in historyRows) {
         await tx.history.insert(row);
       }
-    });
+    }, track: false);
   }
 
   Future<List<Song>> getSongs() => songs.list();
@@ -231,6 +288,30 @@ class LocalMusicRepository {
       'SELECT $totals FROM LISTENING_HISTORY $where',
       arguments,
     )).single;
+    final counts = (await tx._db.rawQuery(
+      'SELECT COUNT(*) AS history_count,COUNT(DISTINCT CASE WHEN listened_ms>0 THEN song_id END) AS unique_tracks FROM LISTENING_HISTORY $where',
+      arguments,
+    )).single;
+    final artistWhere = [...clauses, "TRIM(artist_name) <> ''"].join(' AND ');
+    final artistRows = await tx._db.rawQuery(
+      'SELECT MIN(TRIM(artist_name)) AS artist, $totals FROM LISTENING_HISTORY JOIN SONG USING(song_id) WHERE $artistWhere GROUP BY LOWER(TRIM(artist_name)) HAVING SUM(counted_play)>0 ORDER BY plays DESC,artist ASC',
+      arguments,
+    );
+    final artistCount =
+        (await tx._db.rawQuery(
+              'SELECT COUNT(DISTINCT LOWER(TRIM(artist_name))) AS n FROM LISTENING_HISTORY JOIN SONG USING(song_id) WHERE $artistWhere AND listened_ms>0',
+              arguments,
+            )).single['n']
+            as int;
+    final recentTracks = await tx._db.rawQuery(
+      'SELECT song_id,MAX(started_at) AS latest FROM LISTENING_HISTORY ${where.isEmpty ? 'WHERE' : '$where AND'} listened_ms>0 GROUP BY song_id ORDER BY latest DESC,song_id ASC LIMIT 20',
+      arguments,
+    );
+    final recentlyPlayed = <Song>[];
+    for (final row in recentTracks) {
+      final song = await tx.songs.find(row['song_id'] as String);
+      if (song != null) recentlyPlayed.add(song);
+    }
     final rankings = await tx._db.rawQuery(
       '''SELECT song_id, $totals
       FROM LISTENING_HISTORY $where GROUP BY song_id
@@ -274,6 +355,19 @@ class LocalMusicRepository {
     }
     return ListeningStatistics(
       totalCountedPlays: summary['plays'] as int,
+      uniqueTracks: counts['unique_tracks'] as int,
+      uniqueArtists: artistCount,
+      historyCount: counts['history_count'] as int,
+      recentlyPlayed: recentlyPlayed,
+      topArtists: artistRows
+          .map(
+            (r) => ArtistStatistics(
+              artist: r['artist'] as String,
+              countedPlays: r['plays'] as int,
+              listeningDuration: Duration(milliseconds: r['duration'] as int),
+            ),
+          )
+          .toList(),
       totalListeningDuration: Duration(
         milliseconds: summary['duration'] as int,
       ),
@@ -285,14 +379,73 @@ class LocalMusicRepository {
   });
 
   Future<T> transaction<T>(
-    Future<T> Function(LocalMusicRepository repository) action,
-  ) {
+    Future<T> Function(LocalMusicRepository repository) action, {
+    bool track = true,
+  }) {
     final db = _db;
     if (db is! Database) {
       throw StateError('Nested repository transactions are not supported');
     }
-    return db.transaction(
-      (transaction) => action(LocalMusicRepository(transaction)),
-    );
+    var changed = false;
+    return db
+        .transaction((transaction) async {
+          final tx = LocalMusicRepository(transaction);
+          final before = track && syncOwner != null
+              ? await tx.editableEntities()
+              : null;
+          final result = await action(tx);
+          if (before != null) {
+            final after = await tx.editableEntities();
+            for (final key in {...before.keys, ...after.keys}) {
+              if (jsonEncode(before[key]) == jsonEncode(after[key])) continue;
+              changed = true;
+              final split = key.indexOf(':');
+              final kind = key.substring(0, split),
+                  id = key.substring(split + 1);
+              final queued = await transaction.query(
+                'SYNC_OUTBOX',
+                where: 'device_id=? AND kind=? AND entity_id=?',
+                whereArgs: [syncOwner, kind, id],
+                orderBy: 'sequence DESC',
+                limit: 1,
+              );
+              final confirmed = await transaction.query(
+                'SYNC_BASE',
+                where: 'device_id=? AND kind=? AND entity_id=?',
+                whereArgs: [syncOwner, kind, id],
+                limit: 1,
+              );
+              final base = queued.isNotEmpty
+                  ? jsonDecode(queued.first['desired'] as String)
+                  : confirmed.isNotEmpty
+                  ? jsonDecode(confirmed.first['value'] as String)
+                  : before[key];
+              Object? desired = after[key];
+              if (base is Map && before[key] != null && after[key] != null) {
+                final merged = Map<String, Object?>.from(base);
+                for (final field in after[key]!.keys) {
+                  if (jsonEncode(before[key]![field]) !=
+                      jsonEncode(after[key]![field])) {
+                    merged[field] = after[key]![field];
+                  }
+                }
+                desired = merged;
+              }
+              await transaction.insert('SYNC_OUTBOX', {
+                'operation_id': newMusicIdentifier(),
+                'device_id': syncOwner,
+                'kind': key.substring(0, split),
+                'entity_id': key.substring(split + 1),
+                'base': jsonEncode(base),
+                'desired': jsonEncode(desired),
+              });
+            }
+          }
+          return result;
+        })
+        .then((value) {
+          if (changed) onLocalChange?.call();
+          return value;
+        });
   }
 }

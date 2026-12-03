@@ -1,3 +1,5 @@
+import '../../backend/models/music_models.dart';
+
 import 'package:flutter/material.dart';
 
 import '../routes/app_screen.dart';
@@ -44,8 +46,16 @@ class _StatisticsPageState extends State<StatisticsPage> {
         stats?.totalCountedPlays.toString() ?? '—',
         Icons.graphic_eq,
       ),
-      ('STORAGE USED', 'Unavailable', Icons.storage),
-      ('CURRENT STREAK', 'Unavailable', Icons.local_fire_department_outlined),
+      (
+        'UNIQUE TRACKS',
+        stats?.uniqueTracks.toString() ?? '?',
+        Icons.album_outlined,
+      ),
+      (
+        'UNIQUE ARTISTS',
+        stats?.uniqueArtists.toString() ?? '?',
+        Icons.person_outline,
+      ),
     ];
     return PageBody(
       screen: AppScreen.statistics,
@@ -85,7 +95,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
         Text(
           a == null
               ? 'Period selection is a draft. Statistics are not connected.'
-              : 'Calendar-period totals from saved listening history.',
+              : 'Saved hardware listening records, grouped by session start date.',
           style: mutedStyle,
         ),
         const SizedBox(height: 18),
@@ -179,33 +189,25 @@ class _StatisticsPageState extends State<StatisticsPage> {
               ),
             ),
         const SectionTitle('Top Artists'),
-        SurfaceCard(
-          child: widget.data.integrated || widget.data.songs.isEmpty
-              ? const Text('Artist summaries unavailable.', style: mutedStyle)
-              : Wrap(
-                  spacing: 12,
-                  runSpacing: 12,
-                  children: [
-                    for (final song in widget.data.songs)
-                      SizedBox(
-                        width: 100,
-                        child: Column(
-                          children: [
-                            const ClipOval(
-                              child: IconTile(Icons.person_outline, size: 54),
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              song.artistName,
-                              style: mutedStyle,
-                              textAlign: TextAlign.center,
-                            ),
-                          ],
-                        ),
-                      ),
-                  ],
-                ),
-        ),
+        if (stats == null || stats.topArtists.isEmpty)
+          const SurfaceCard(
+            child: Text('No top artists available.', style: mutedStyle),
+          ),
+        if (stats != null)
+          for (final artist in stats.topArtists)
+            SurfaceCard(
+              child: ListTile(
+                leading: const Icon(Icons.person_outline),
+                title: Text(artist.artist),
+                trailing: StatusPill('${artist.countedPlays} plays'),
+              ),
+            ),
+        const SectionTitle('Recently Played'),
+        if (stats == null || stats.recentlyPlayed.isEmpty)
+          const Text('No recently played songs.', style: mutedStyle),
+        if (stats != null)
+          for (final song in stats.recentlyPlayed)
+            SurfaceCard(child: SongRow(song: song)),
         const SectionTitle('Recent Listening Activity'),
         SurfaceCard(
           child: Column(
@@ -218,24 +220,22 @@ class _StatisticsPageState extends State<StatisticsPage> {
                 ),
               if (stats != null)
                 for (final history in stats.recentHistory)
-                  SettingsRow(
-                    title: widget.data.integrated
-                        ? widget.data.availableSongs
-                                  .where(
-                                    (song) => song.songId == history.songId,
-                                  )
-                                  .firstOrNull
-                                  ?.title ??
-                              history.songId
-                        : history.songId,
-                    subtitle:
-                        '${history.startedAt.toIso8601String().split('T').first} · ${history.listenedMs} ms',
-                    icon: Icons.history,
+                  _HistoryItem(
+                    history: history,
+                    song: widget.data.availableSongs
+                        .where((song) => song.songId == history.songId)
+                        .firstOrNull,
                   ),
             ],
           ),
         ),
-        const ActionPill('Export Statistics', icon: Icons.ios_share),
+        if (a != null &&
+            stats != null &&
+            stats.recentHistory.length < stats.historyCount)
+          TextButton(
+            onPressed: () => a.quietly(a.loadMoreHistory),
+            child: const Text('Load more history'),
+          ),
         const SizedBox(height: 16),
         PresentationNotice(
           data: widget.data,
@@ -245,6 +245,34 @@ class _StatisticsPageState extends State<StatisticsPage> {
       ],
     );
   }
+}
+
+class _HistoryItem extends StatelessWidget {
+  const _HistoryItem({required this.history, this.song});
+  final ListeningHistory history;
+  final Song? song;
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 6),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (song != null)
+          SongRow(
+            song: song!,
+            trailing: StatusPill(
+              history.countedPlay ? 'Counted play' : 'Partial listen',
+            ),
+          )
+        else
+          Text(history.songId, style: titleStyle),
+        Text(
+          '${history.startedAt.toLocal()} ? ${playbackTime(Duration(milliseconds: history.listenedMs))}',
+          style: mutedStyle,
+        ),
+      ],
+    ),
+  );
 }
 
 class ActivityChart extends StatelessWidget {

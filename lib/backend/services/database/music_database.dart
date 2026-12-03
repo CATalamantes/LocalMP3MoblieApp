@@ -15,11 +15,18 @@ class MusicDatabase {
       return await factory.openDatabase(
         path,
         options: OpenDatabaseOptions(
-          version: 1,
+          version: 2,
           onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
           onCreate: (db, version) async {
-            for (final statement in _schema) {
+            for (final statement in [..._schema, ...syncSchema]) {
               await db.execute(statement);
+            }
+          },
+          onUpgrade: (db, oldVersion, newVersion) async {
+            if (oldVersion < 2) {
+              for (final sql in syncSchema) {
+                await db.execute(sql);
+              }
             }
           },
           // Do not silently recreate data if a newer schema is encountered.
@@ -41,6 +48,11 @@ class MusicDatabase {
       _opening = null;
     }
   }
+
+  static const syncSchema = [
+    'CREATE TABLE SYNC_BASE (device_id TEXT NOT NULL, kind TEXT NOT NULL, entity_id TEXT NOT NULL, value TEXT, PRIMARY KEY(device_id,kind,entity_id))',
+    'CREATE TABLE SYNC_OUTBOX (sequence INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, device_id TEXT NOT NULL, kind TEXT NOT NULL, entity_id TEXT NOT NULL, base TEXT, desired TEXT, submitted TEXT, artwork_submitted TEXT)',
+  ];
 
   static const _schema = [
     '''CREATE TABLE SONG (

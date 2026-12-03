@@ -66,6 +66,7 @@ class _LibraryPageState extends State<LibraryPage> {
   Widget build(BuildContext context) => PageBody(
     screen: AppScreen.library,
     children: [
+      const PendingLibraryNotice(),
       Row(
         children: [
           IconButton(

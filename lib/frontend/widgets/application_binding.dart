@@ -81,6 +81,11 @@ class FrontendActions {
       if (!active) return;
       await quietly(dependencies.library.loadCachedSongs);
       await quietly(dependencies.playlists.loadPlaylists);
+      if (!active) return;
+      dependencies.playback.refreshMetadata(
+        dependencies.library.state.data.songs,
+      );
+      await quietly(loadStatistics);
     });
   }
   StreamSubscription<void>? _librarySubscription;
@@ -91,6 +96,7 @@ class FrontendActions {
   }
 
   final AppDependencies dependencies;
+  int historyLimit = 20;
   StatisticsPeriod period = StatisticsPeriod.allTime;
   String? detailSongId;
   bool active = true;
@@ -139,11 +145,20 @@ class FrontendActions {
     StatisticsPeriod? selected,
     String? songId,
   }) async {
-    if (selected != null) period = selected;
+    if (selected != null && selected != period) {
+      period = selected;
+      historyLimit = 20;
+    }
     await dependencies.statistics.load(
       period: period,
       songId: songId ?? detailSongId,
+      recentLimit: historyLimit,
     );
+  }
+
+  Future<void> loadMoreHistory() async {
+    historyLimit += 20;
+    await loadStatistics();
   }
 
   Future<void> refreshSong(String songId) async {
@@ -544,6 +559,29 @@ class _BoundContentState extends State<BoundContent> with RouteAware {
           child: Builder(builder: (context) => widget.builder(context, data)),
         );
       },
+    );
+  }
+}
+
+class PendingLibraryNotice extends StatelessWidget {
+  const PendingLibraryNotice({super.key});
+  @override
+  Widget build(BuildContext context) {
+    final d = ApplicationScope.of(context)?.dependencies;
+    if (d == null || d.deviceMusic == null) return const SizedBox.shrink();
+    return AnimatedBuilder(
+      animation: Listenable.merge([d.library, d.playlists]),
+      builder: (context, _) => FutureBuilder<int>(
+        future: d.music.pendingCount(),
+        builder: (context, snapshot) => (snapshot.data ?? 0) == 0
+            ? const SizedBox.shrink()
+            : Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(
+                  '${snapshot.data} changes saved locally; pending synchronization.${d.deviceMusic!.syncError == null ? '' : ' ${d.deviceMusic!.syncError}'}',
+                ),
+              ),
+      ),
     );
   }
 }

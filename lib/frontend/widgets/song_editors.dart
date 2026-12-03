@@ -16,14 +16,27 @@ Future<void> showSongEditor(
   builder: (_) => SongInformationEditor(actions: actions, song: song),
 );
 
+Future<void> showArtworkEditor(
+  BuildContext context,
+  FrontendActions actions,
+  Song song,
+) => showDialog<void>(
+  context: context,
+  barrierDismissible: false,
+  builder: (_) =>
+      SongInformationEditor(actions: actions, song: song, artworkOnly: true),
+);
+
 class SongInformationEditor extends StatefulWidget {
   const SongInformationEditor({
     super.key,
     required this.actions,
     required this.song,
+    this.artworkOnly = false,
   });
   final FrontendActions actions;
   final Song song;
+  final bool artworkOnly;
   @override
   State<SongInformationEditor> createState() => _SongInformationEditorState();
 }
@@ -85,12 +98,26 @@ class _SongInformationEditorState extends State<SongInformationEditor> {
           'Song saved. A view could not refresh; reopen it to reload saved data.',
         );
       }
+      final pending = await widget.actions.dependencies.music.pendingCount();
+      if (pending > 0) {
+        warnings.insert(
+          0,
+          'Saved locally. Changes are pending hardware synchronization.',
+        );
+      }
       if (mounted) {
         final messenger = ScaffoldMessenger.of(context);
         Navigator.pop(context);
         messenger.showSnackBar(
           SnackBar(
-            content: Text(['Song information saved.', ...warnings].join(' ')),
+            content: Text(
+              [
+                widget.artworkOnly
+                    ? 'Artwork saved.'
+                    : 'Song information saved.',
+                ...warnings,
+              ].join(' '),
+            ),
           ),
         );
       }
@@ -113,7 +140,9 @@ class _SongInformationEditorState extends State<SongInformationEditor> {
     canPop: !_pending,
     child: AlertDialog(
       scrollable: true,
-      title: const Text('Edit Song Information'),
+      title: Text(
+        widget.artworkOnly ? 'Change Artwork' : 'Edit Song Information',
+      ),
       content: SizedBox(
         width: 420,
         child: Form(
@@ -135,41 +164,42 @@ class _SongInformationEditorState extends State<SongInformationEditor> {
                 spacing: 8,
                 children: [
                   TextButton(
-                    onPressed:
-                        _pending ||
-                            widget.actions.dependencies.deviceMusic != null
-                        ? null
-                        : _pick,
-                    child: const Text('Choose artwork'),
+                    onPressed: _pending ? null : _pick,
+                    child: Text(
+                      widget.artworkOnly ? 'Choose Image' : 'Choose artwork',
+                    ),
                   ),
                   TextButton(
-                    onPressed:
-                        _pending ||
-                            widget.actions.dependencies.deviceMusic != null
+                    onPressed: _pending
                         ? null
                         : () => setState(() {
                             _replacement = null;
                             _clear = true;
                           }),
-                    child: const Text('Clear artwork'),
+                    child: Text(
+                      widget.artworkOnly ? 'Remove Artwork' : 'Clear artwork',
+                    ),
                   ),
                 ],
               ),
-              TextFormField(
-                key: const ValueKey('song-title'),
-                controller: _title,
-                enabled: !_pending,
-                decoration: const InputDecoration(labelText: 'Title'),
-                validator: (v) =>
-                    v == null || v.trim().isEmpty ? 'Title is required' : null,
-              ),
+              if (!widget.artworkOnly)
+                TextFormField(
+                  key: const ValueKey('song-title'),
+                  controller: _title,
+                  enabled: !_pending,
+                  decoration: const InputDecoration(labelText: 'Title'),
+                  validator: (v) => v == null || v.trim().isEmpty
+                      ? 'Title is required'
+                      : null,
+                ),
               const SizedBox(height: 16),
-              TextFormField(
-                key: const ValueKey('song-artist'),
-                controller: _artist,
-                enabled: !_pending,
-                decoration: const InputDecoration(labelText: 'Artist'),
-              ),
+              if (!widget.artworkOnly)
+                TextFormField(
+                  key: const ValueKey('song-artist'),
+                  controller: _artist,
+                  enabled: !_pending,
+                  decoration: const InputDecoration(labelText: 'Artist'),
+                ),
               const SizedBox(height: 16),
               Text(
                 '${widget.song.audioFormat} · ${playbackTime(Duration(milliseconds: widget.song.durationMs))}',
@@ -179,7 +209,7 @@ class _SongInformationEditorState extends State<SongInformationEditor> {
                 'PNG or JPEG, up to 5 MiB and 4096 × 4096 pixels. Changes are saved only after Save.',
                 style: mutedStyle,
               ),
-              if (_pending) const Text('Please wait…'),
+              if (_pending) const LinearProgressIndicator(),
               if (_error != null)
                 Text(_error!, key: const ValueKey('song-edit-error')),
             ],
@@ -194,7 +224,11 @@ class _SongInformationEditorState extends State<SongInformationEditor> {
         ),
         TextButton(
           key: const ValueKey('song-edit-save'),
-          onPressed: _pending ? null : _save,
+          onPressed:
+              _pending ||
+                  (widget.artworkOnly && _replacement == null && !_clear)
+              ? null
+              : _save,
           child: const Text('Save'),
         ),
       ],

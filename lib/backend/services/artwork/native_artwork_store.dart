@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as path;
 
 import 'artwork_store.dart';
+import '../../controllers/controller_state.dart' show newMusicIdentifier;
 
 ArtworkStore createArtworkStore({String namespace = 'cta2000-artwork'}) =>
     NativeArtworkStore(
@@ -27,8 +28,17 @@ class NativeArtworkStore implements ArtworkStore {
   }
 
   @override
-  Future<void> write(String id, Uint8List bytes) async =>
-      (await _file(id)).writeAsBytes(bytes, flush: true);
+  Future<void> write(String id, Uint8List bytes) async {
+    final target = await _file(id);
+    final temporary = File('${target.path}.${newMusicIdentifier()}.tmp');
+    try {
+      await temporary.writeAsBytes(bytes, flush: true);
+      await temporary.rename(target.path);
+    } finally {
+      if (await temporary.exists()) await temporary.delete();
+    }
+  }
+
   @override
   Future<Uint8List?> read(String id) async {
     final file = await _file(id);

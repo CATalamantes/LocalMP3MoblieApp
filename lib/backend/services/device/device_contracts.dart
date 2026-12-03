@@ -48,17 +48,20 @@ class DeviceSettings {
     required this.deviceId,
     required this.baseUri,
     this.autoReconnect = true,
+    this.userDisconnected = false,
     this.bleDiscoveryId,
   });
   final String deviceId;
   final Uri baseUri;
   final bool autoReconnect;
+  final bool userDisconnected;
   final String? bleDiscoveryId;
 
   Map<String, Object?> toMap() => {
     'deviceId': deviceId,
     'baseUri': baseUri.toString(),
     'autoReconnect': autoReconnect,
+    'userDisconnected': userDisconnected,
     if (bleDiscoveryId != null) 'bleDiscoveryId': bleDiscoveryId,
   };
 
@@ -66,6 +69,7 @@ class DeviceSettings {
     deviceId: map['deviceId'] as String,
     baseUri: Uri.parse(map['baseUri'] as String),
     autoReconnect: map['autoReconnect'] as bool,
+    userDisconnected: map['userDisconnected'] as bool? ?? false,
     bleDiscoveryId: map['bleDiscoveryId'] as String?,
   );
 }

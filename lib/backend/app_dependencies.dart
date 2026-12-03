@@ -1,3 +1,4 @@
+import 'controllers/wifi_controller.dart';
 import 'controllers/device_controller.dart';
 import 'services/device/device_contracts.dart';
 import 'services/device/platform_device.dart';
@@ -8,7 +9,6 @@ import 'package:flutter/foundation.dart';
 
 import 'controllers/library_controller.dart';
 import 'controllers/playlist_controller.dart';
-import 'controllers/device_playlist_controller.dart';
 import 'controllers/lyrics_controller.dart';
 import 'controllers/statistics_controller.dart';
 import 'controllers/playback_controller.dart';
@@ -52,6 +52,7 @@ class AppDependencies {
   late final DeviceMusicService? deviceMusic = adapters == null
       ? null
       : DeviceMusicService(radxa, connections, music);
+  late final wifi = deviceMusic == null ? null : WifiController(deviceMusic!);
   late final library = LibraryController(
     music,
     artwork: artwork,
@@ -59,7 +60,7 @@ class AppDependencies {
   );
   late final PlaylistController playlists = deviceMusic == null
       ? PlaylistController(music)
-      : DevicePlaylistController(music, deviceMusic!);
+      : PlaylistController(music);
   late final lyrics = LyricsController(music, remote: deviceMusic);
   late final statistics = StatisticsController(music);
   late final playback = PlaybackController(
@@ -165,6 +166,12 @@ class AppDependencies {
     } catch (_) {
       /* State retains the typed failure. */
     }
+    await dependencies.deviceMusic?.initialize();
+    try {
+      await dependencies.wifi?.restore();
+    } catch (_) {
+      // Network recovery storage must not prevent opening the offline library.
+    }
     return dependencies;
   }
 
@@ -175,11 +182,13 @@ class AppDependencies {
     playlists.dispose();
     lyrics.dispose();
     statistics.dispose();
+    wifi?.dispose();
     await device.close();
     await playback.close();
     await deviceMusic?.close();
     await adapters?.close();
     await artwork.pendingOperations;
+    artwork.dispose();
     http?.close();
     await database.close();
   }

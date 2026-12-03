@@ -1,5 +1,13 @@
 // Service data only. These types do not add SQLite tables or device trust.
 enum DeviceOperation {
+  syncApply,
+  syncReceipt,
+  artworkBegin,
+  artworkChunk,
+  artworkCommit,
+  artworkAbort,
+  artworkRead,
+  artworkRemove,
   revokeTrust,
   setVolume,
   setQueue,
@@ -46,6 +54,8 @@ enum DeviceOperation {
 
 extension DeviceOperationPolicy on DeviceOperation {
   bool get changesState => !{
+    DeviceOperation.syncReceipt,
+    DeviceOperation.artworkRead,
     DeviceOperation.library,
     DeviceOperation.scanLibrary,
     DeviceOperation.wifiScan,

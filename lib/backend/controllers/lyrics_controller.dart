@@ -39,7 +39,7 @@ class LyricsController extends MusicController<LyricsData> {
   Future<void> clearManualLyrics(String songId) => _save(songId, null);
 
   Future<void> _save(String songId, String? text) => execute(() async {
-    if (remote != null) {
+    if (remote != null && repository.syncOwner == null) {
       await remote!.mutate(DeviceOperation.saveSong, {
         'song_id': songId,
         'lyrics_text': text,

@@ -317,7 +317,10 @@ class DeviceController extends MusicController<DeviceData> {
 
   Future<void> disconnect() {
     pairing.cancel();
-    final pending = connections.disconnect();
+    final pending = () async {
+      await connections.setUserDisconnected(true);
+      await connections.disconnect();
+    }();
     return _perform(DevicePhase.disconnected, (request) async {
       await pending;
       _check(request);

@@ -13,6 +13,7 @@ import 'song_editors.dart';
 import 'playlist_pickers.dart';
 import '../../backend/controllers/playback_controller.dart';
 import '../../backend/services/audio/audio_service.dart';
+import '../../backend/services/artwork/artwork_service.dart';
 
 const headingStyle = TextStyle(
   fontSize: 22,
@@ -206,11 +207,18 @@ class _ManagedArtwork extends StatefulWidget {
 }
 
 class _ManagedArtworkState extends State<_ManagedArtwork> {
+  ArtworkService? _service;
   Future<Uint8List?>? _image;
   String? _reference;
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final service = ApplicationScope.of(context)?.dependencies.artwork;
+    if (_service != service) {
+      _service?.removeListener(_refresh);
+      _service = service;
+      _service?.addListener(_refresh);
+    }
     _load();
   }
 
@@ -227,6 +235,20 @@ class _ManagedArtworkState extends State<_ManagedArtwork> {
         ApplicationScope.of(context)?.dependencies.artwork
             .read(widget.reference) ??
         Future.value(null);
+  }
+
+  void _refresh() {
+    if (!mounted) return;
+    setState(() {
+      _image = null;
+      _load();
+    });
+  }
+
+  @override
+  void dispose() {
+    _service?.removeListener(_refresh);
+    super.dispose();
   }
 
   @override
@@ -619,6 +641,13 @@ class SongRow extends StatelessWidget {
                   showPlaylistChooser(context, actions, song);
                 },
                 child: const Text('Add to Playlist'),
+              ),
+              TextButton(
+                onPressed: () {
+                  Navigator.pop(sheetContext);
+                  showArtworkEditor(context, actions, song);
+                },
+                child: const Text('Change Artwork'),
               ),
               TextButton(
                 onPressed: () {

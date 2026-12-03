@@ -1,8 +1,13 @@
+import 'dart:convert';
+
+import '../services/device/device_protocol.dart';
+import '../services/device/device_contracts.dart';
 import '../models/music_models.dart';
 import '../models/device_models.dart';
 import '../services/device/device_music_service.dart';
 import '../services/database/local_music_repository.dart';
 import '../services/artwork/artwork_service.dart';
+import '../services/artwork/device_artwork_service.dart';
 import 'controller_state.dart';
 
 enum SongSort { title, artist, dateAdded }
@@ -84,7 +89,91 @@ class LibraryController extends MusicController<LibraryData> {
     this.remote,
   }) : _clock = clock ?? DateTime.now,
        artwork = artwork ?? ArtworkService(),
-       super(LibraryData());
+       super(LibraryData()) {
+    deviceArtwork = remote == null
+        ? null
+        : DeviceArtworkService(remote!, this.artwork);
+    remote?.synchronizeArtwork = (row, hardware) async {
+      final op = '${row['operation_id']}-artwork';
+      final receipt = DeviceProtocol.object(
+        await remote!.command(DeviceOperation.syncReceipt, {
+          'operation_id': op,
+        }),
+      );
+      if (receipt['found'] == true) {
+        return DeviceProtocol.object(
+              DeviceProtocol.object(receipt['result'])['song'],
+            )['artwork_path']
+            as String?;
+      }
+      final staged = row['artwork_submitted'];
+      if (staged != null) {
+        final request = DeviceProtocol.object(jsonDecode(staged as String));
+        try {
+          final restored = DeviceProtocol.object(
+            await remote!.command(
+              request.containsKey('upload_id')
+                  ? DeviceOperation.artworkCommit
+                  : DeviceOperation.artworkRemove,
+              request,
+            ),
+          );
+          if (restored['accepted'] == true) {
+            return DeviceProtocol.object(restored['song'])['artwork_path']
+                as String?;
+          }
+        } catch (error) {
+          if (error is! DeviceFailure ||
+              error.kind != DeviceFailureKind.invalidInput) {
+            rethrow;
+          }
+          if (request.containsKey('upload_id')) {
+            await remote!.command(DeviceOperation.artworkAbort, {
+              'upload_id': request['upload_id'],
+            });
+          } else {
+            rethrow;
+          }
+        }
+      }
+      final id = hardware['song_id'] as String;
+      final cached = await repository.songs.find(id);
+      if (cached == null) throw MusicRecordNotFound('song', id);
+      final before = Song.fromMap({
+        ...cached.toMap(),
+        'artwork_path': hardware['artwork_path'],
+      });
+      final target = hardware['target_artwork'] as String?;
+      final bytes = target == null ? null : await this.artwork.read(target);
+      if (target != null && bytes == null) {
+        throw const ArtworkFailure('Pending artwork bytes are unavailable.');
+      }
+      final confirmed = await deviceArtwork!.save(
+        before,
+        bytes == null ? null : ArtworkDraft(bytes),
+        remove: target == null,
+        applyToCache: false,
+        operationId: op,
+        beforeCommit: (request) async {
+          await repository.executor.update(
+            'SYNC_OUTBOX',
+            {'artwork_submitted': jsonEncode(request)},
+            where: 'operation_id=?',
+            whereArgs: [row['operation_id']],
+          );
+        },
+      );
+      return confirmed.song.artworkPath;
+    };
+  }
+  late final DeviceArtworkService? deviceArtwork;
+  @override
+  void dispose() {
+    if (remote != null) remote!.synchronizeArtwork = null;
+    deviceArtwork?.dispose();
+    super.dispose();
+  }
+
   final LocalMusicRepository repository;
   final DeviceMusicService? remote;
   final DateTime Function() _clock;
@@ -101,6 +190,14 @@ class LibraryController extends MusicController<LibraryData> {
     }
     for (final ref in _pendingCleanup.toList()) {
       try {
+        final pending = await repository.executor.query('SYNC_OUTBOX');
+        if (pending.any(
+          (r) =>
+              r['desired'].toString().contains(ref) ||
+              r['base'].toString().contains(ref),
+        )) {
+          continue;
+        }
         if (!(await repository.getSongs()).any((s) => s.artworkPath == ref)) {
           await artwork.delete(ref);
         }
@@ -187,27 +284,65 @@ class LibraryController extends MusicController<LibraryData> {
     String songId,
     SongMetadataUpdate update,
   ) => execute(() async {
-    if (remote != null) {
-      if (update.replacementArtwork != null ||
-          update.artworkPath != null ||
-          update.clearArtwork ||
+    if (remote != null && repository.syncOwner == null) {
+      if (update.title != null) requireName(update.title!);
+      if (update.artworkPath != null ||
           update.durationMs != null ||
           update.audioFormat != null) {
         throw const ControllerFailure(
           ControllerFailureKind.unavailable,
-          'Device artwork transfers and format edits are unavailable.',
+          'Direct artwork paths and format edits are unavailable.',
         );
       }
-      await remote!.mutate(DeviceOperation.saveSong, {
-        'song_id': songId,
-        if (update.title != null) 'title': requireName(update.title!),
-        if (update.artistName != null) 'artist_name': update.artistName,
-      });
-      final song = (await repository.songs.find(songId))!;
-      return ControllerResult(
-        await _read(selected: song),
-        SongSaveResult(song, []),
-      );
+      if (update.replacementArtwork != null && update.clearArtwork) {
+        throw const ArtworkFailure('Choose either replacement or removal.');
+      }
+      final warnings = <String>[];
+      Song? changed;
+      if (update.replacementArtwork != null || update.clearArtwork) {
+        final before = await repository.songs.find(songId);
+        if (before == null) throw MusicRecordNotFound('song', songId);
+        final receipt = await artwork.exclusive(
+          () => deviceArtwork!.save(
+            before,
+            update.replacementArtwork,
+            remove: update.clearArtwork,
+          ),
+        );
+        changed = receipt.song;
+        warnings.addAll(receipt.warnings);
+      }
+      if (update.title != null || update.artistName != null) {
+        try {
+          await remote!.mutate(DeviceOperation.saveSong, {
+            'song_id': songId,
+            if (update.title != null) 'title': requireName(update.title!),
+            if (update.artistName != null) 'artist_name': update.artistName,
+          });
+          changed = await repository.songs.find(songId);
+        } catch (_) {
+          if (changed == null) rethrow;
+          warnings.add(
+            'Artwork saved. Text metadata could not be confirmed; refresh before editing it again.',
+          );
+        }
+      }
+      final song = changed ?? await repository.songs.find(songId);
+      if (song == null) throw MusicRecordNotFound('song', songId);
+      LibraryData data;
+      try {
+        data = await _read(selected: song);
+      } catch (_) {
+        if (changed == null) rethrow;
+        warnings.add(
+          'Artwork saved. Refresh the library to reload its metadata.',
+        );
+        data = LibraryData(
+          songs: state.data.songs.map((s) => s.songId == songId ? song : s),
+          selectedSong: song,
+        );
+      }
+      return ControllerResult(data, SongSaveResult(song, warnings));
     }
     return artwork.exclusive(() async {
       ensureActive();

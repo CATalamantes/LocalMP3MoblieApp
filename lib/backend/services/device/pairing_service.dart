@@ -449,7 +449,15 @@ class PairingService {
       }
       HttpConfiguration(baseUri: updated.baseUri);
       _check(generation);
-      await settings.write(updated);
+      await settings.write(
+        DeviceSettings(
+          deviceId: updated.deviceId,
+          baseUri: updated.baseUri,
+          autoReconnect: updated.autoReconnect,
+          bleDiscoveryId: updated.bleDiscoveryId,
+          userDisconnected: saved.userDisconnected,
+        ),
+      );
     });
     _writes = update.then<void>((_) {}, onError: (Object _, StackTrace _) {});
     return update;
