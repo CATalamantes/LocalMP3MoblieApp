@@ -49,7 +49,7 @@ class MobileDeviceSettingsStore implements DeviceSettingsStore {
   }
 }
 
-class MobileCredentialStore implements CredentialStore {
+class MobileCredentialStore implements CredentialStore, PendingEnrollmentStore {
   MobileCredentialStore({FlutterSecureStorage? storage})
     : _storage = storage ?? const FlutterSecureStorage();
   final FlutterSecureStorage _storage;
@@ -77,6 +77,16 @@ class MobileCredentialStore implements CredentialStore {
     _requireMobile();
     await _storage.delete(key: _key);
   }
+
+  @override
+  Future<String?> readPendingEnrollment() =>
+      _storage.read(key: '$_key.pending');
+  @override
+  Future<void> writePendingEnrollment(String value) =>
+      _storage.write(key: '$_key.pending', value: value);
+  @override
+  Future<void> clearPendingEnrollment() =>
+      _storage.delete(key: '$_key.pending');
 }
 
 /// Windows has its own credential namespace; browser stores remain forbidden.
@@ -100,7 +110,8 @@ class WindowsDeviceSettingsStore implements DeviceSettingsStore {
   Future<void> clear() => _preferences.remove(_key);
 }
 
-class WindowsCredentialStore implements CredentialStore {
+class WindowsCredentialStore
+    implements CredentialStore, PendingEnrollmentStore {
   final _storage = const FlutterSecureStorage();
   static const _key = 'cta2000.windows.trusted-device.credentials.v1';
   @override
@@ -118,4 +129,13 @@ class WindowsCredentialStore implements CredentialStore {
       _storage.write(key: _key, value: jsonEncode(value.toMap()));
   @override
   Future<void> clear() => _storage.delete(key: _key);
+  @override
+  Future<String?> readPendingEnrollment() =>
+      _storage.read(key: '$_key.pending');
+  @override
+  Future<void> writePendingEnrollment(String value) =>
+      _storage.write(key: '$_key.pending', value: value);
+  @override
+  Future<void> clearPendingEnrollment() =>
+      _storage.delete(key: '$_key.pending');
 }

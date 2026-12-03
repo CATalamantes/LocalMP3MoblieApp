@@ -19,6 +19,7 @@ class ConnectionManager extends ChangeNotifier {
     required this.credentials,
     DeviceTransport? wifiTransport,
     DeviceTransport? bleTransport,
+    this.discoverEndpoints,
   }) : _wifi = wifiTransport,
        _ble = bleTransport,
        _waitForRetry = _wait,
@@ -29,12 +30,14 @@ class ConnectionManager extends ChangeNotifier {
     required this.credentials,
     required DeviceTransport wifiTransport,
     DeviceTransport? bleTransport,
+    this.discoverEndpoints,
     ReconnectWait? waitForRetry,
   }) : _wifi = wifiTransport,
        _ble = bleTransport,
        _waitForRetry = waitForRetry ?? _wait,
        testOnly = true;
 
+  final Future<List<Uri>> Function()? discoverEndpoints;
   final DeviceSettingsStore settings;
   final CredentialStore credentials;
   final DeviceTransport? _wifi, _ble;
@@ -70,6 +73,7 @@ class ConnectionManager extends ChangeNotifier {
     String? operation,
     bool largeTransfer = false,
     bool automatic = true,
+    Uri? endpoint,
   }) async {
     if (_disposed) throw const DeviceFailure(DeviceFailureKind.cancelled);
     _manualDisconnect = false;
@@ -95,9 +99,9 @@ class ConnectionManager extends ChangeNotifier {
       await previous?.disconnect();
       if (!_current(generation)) return;
       final saved = await settings.read();
-      final secret = await credentials.read();
+      final storedSecret = await credentials.read();
       if (!_current(generation)) return;
-      if (saved == null && secret == null) {
+      if (saved == null && storedSecret == null) {
         _publish(
           ConnectionSnapshot(ConnectionPhase.disconnected, testOnly: testOnly),
           generation,
@@ -105,14 +109,32 @@ class ConnectionManager extends ChangeNotifier {
         return;
       }
       if (saved == null ||
-          secret == null ||
-          saved.deviceId != secret.deviceId ||
-          secret.credential.isEmpty ||
-          secret.pinnedIdentity.isEmpty ||
+          storedSecret == null ||
+          saved.deviceId != storedSecret.deviceId ||
+          storedSecret.credential.isEmpty ||
+          storedSecret.pinnedIdentity.isEmpty ||
           saved.baseUri.scheme != 'https') {
         throw const DeviceFailure(DeviceFailureKind.untrusted);
       }
-      HttpConfiguration(baseUri: saved.baseUri);
+      DeviceCredentials secret=storedSecret;
+      final authenticationSecret = secret.tlsServerName == null
+          ? DeviceCredentials(
+              deviceId: secret.deviceId,
+              credential: secret.credential,
+              pinnedIdentity: secret.pinnedIdentity,
+              tlsServerName: saved.baseUri.host,
+            )
+          : secret;
+      var candidateSettings = endpoint == null
+          ? saved
+          : DeviceSettings(
+              deviceId: saved.deviceId,
+              baseUri: endpoint,
+              autoReconnect: saved.autoReconnect,
+              bleDiscoveryId: saved.bleDiscoveryId,
+            );
+      List<Uri>? discovered;
+      HttpConfiguration(baseUri: candidateSettings.baseUri);
       if (automatic && !saved.autoReconnect) {
         _publish(
           ConnectionSnapshot(ConnectionPhase.disconnected, testOnly: testOnly),
@@ -129,6 +151,21 @@ class ConnectionManager extends ChangeNotifier {
       );
       for (var attempt = 0; attempt < 4; attempt++) {
         if (!_current(generation)) return;
+        if (attempt > 0 && discoverEndpoints != null) {
+          discovered ??= await discoverEndpoints!();
+          final candidates = discovered
+              .where((uri) => uri != saved.baseUri)
+              .take(3)
+              .toList();
+          if (candidates.isNotEmpty) {
+            candidateSettings = DeviceSettings(
+              deviceId: saved.deviceId,
+              baseUri: candidates[(attempt - 1) % candidates.length],
+              autoReconnect: saved.autoReconnect,
+              bleDiscoveryId: saved.bleDiscoveryId,
+            );
+          }
+        }
         if (attempt > 0) {
           await _waitForRetry(
             Duration(seconds: 1 << (attempt - 1)),
@@ -142,7 +179,12 @@ class ConnectionManager extends ChangeNotifier {
         }
         if (!_current(generation)) return;
         try {
-          await _authenticate(_wifi, saved, secret, cancellation);
+          await _authenticate(
+            _wifi,
+            candidateSettings,
+            authenticationSecret,
+            cancellation,
+          );
           if (!_current(generation)) return;
           if (!await _trustMatches(saved, secret)) {
             await _wifi.disconnect();
@@ -154,11 +196,16 @@ class ConnectionManager extends ChangeNotifier {
         } on DeviceFailure catch (error) {
           if (!_current(generation)) return;
           // Auth/identity errors are terminal: never downgrade security.
+          if(error.kind==DeviceFailureKind.identity && endpoint==null && candidateSettings.baseUri!=saved.baseUri){
+            if(attempt==3)rethrow;
+            continue; // discard an unrelated discovery candidate without saving it
+          }
           if (error.kind != DeviceFailureKind.transient) rethrow;
           final ble = _ble;
           if (!largeTransfer &&
               operation != null &&
               ble != null &&
+              (testOnly || saved.bleDiscoveryId != null) &&
               ble.supports(operation)) {
             try {
               await _authenticate(ble, saved, secret, cancellation);
@@ -179,7 +226,18 @@ class ConnectionManager extends ChangeNotifier {
             continue;
           }
         }
-        _savedSession = saved;
+        if (_active?.kind == TransportKind.wifi &&
+            candidateSettings.baseUri != saved.baseUri) {
+          if (secret.tlsServerName == null) {
+            await credentials.write(authenticationSecret);
+            secret = authenticationSecret;
+          }
+          await settings.write(candidateSettings);
+          if (!_current(generation)) return;
+        }
+        _savedSession = _active?.kind == TransportKind.wifi
+            ? candidateSettings
+            : saved;
         _secretSession = secret;
         _publish(
           ConnectionSnapshot(
@@ -196,6 +254,7 @@ class ConnectionManager extends ChangeNotifier {
         ConnectionSnapshot(
           ConnectionPhase.failed,
           failure: error.kind,
+          diagnostic: error.diagnostic,
           testOnly: testOnly,
         ),
         generation,
@@ -227,7 +286,8 @@ class ConnectionManager extends ChangeNotifier {
           current.autoReconnect == saved.autoReconnect &&
           credential.deviceId == secret.deviceId &&
           credential.credential == secret.credential &&
-          credential.pinnedIdentity == secret.pinnedIdentity;
+          credential.pinnedIdentity == secret.pinnedIdentity &&
+          credential.tlsServerName == secret.tlsServerName;
     } on DeviceFailure {
       rethrow;
     } catch (_) {

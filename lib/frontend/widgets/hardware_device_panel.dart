@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
 import '../../backend/models/device_models.dart';
 import '../../backend/services/device/device_contracts.dart';
 import '../../backend/services/device/device_protocol.dart';
+import '../../backend/services/device/wifi_enrollment.dart';
 import '../routes/app_screen.dart';
 import 'application_binding.dart';
 import 'design_widgets.dart';
@@ -28,17 +30,29 @@ class _HardwareDevicePanelState extends State<HardwareDevicePanel> {
     _ => 'Unavailable',
   };
   bool busy = false;
-  String? error;
+  String? error, notice;
+  final _endpoint = TextEditingController();
+  final _bundle = TextEditingController();
+  Uri? endpoint() {
+    final value = _endpoint.text.trim();
+    if (value.isEmpty) return null;
+    final uri = Uri.parse(value.contains('://') ? value : 'https://$value');
+    return uri.hasPort ? uri : uri.replace(port: 8443);
+  }
+
   Map<String, Object?>? wifi;
   List<Uri> wifiDevices = [];
   List<Map<String, Object?>> networks = [], saved = [], audio = [];
   Timer? _statusTimer;
+  String? _networkOperation, _networkMessage;
+  int? _networkDeadline;
   FrontendActions get actions => ApplicationScope.of(context)!;
   Future<void> run(Future<void> Function() work) async {
     if (busy) return;
     setState(() {
       busy = true;
       error = null;
+      notice = null;
     });
     try {
       await work();
@@ -46,7 +60,7 @@ class _HardwareDevicePanelState extends State<HardwareDevicePanel> {
       if (mounted) {
         setState(
           () => error = e is DeviceFailure
-              ? 'Device operation failed (${e.kind.name}).'
+              ? e.diagnostic ?? 'Device operation failed (${e.kind.name}).'
               : actionError(e),
         );
       }
@@ -68,9 +82,9 @@ class _HardwareDevicePanelState extends State<HardwareDevicePanel> {
       child: Text(text),
     ),
   );
-  Future<void> connect() async {
+  Future<void> connect({Uri? target}) async {
     final d = actions.dependencies;
-    await d.device.connect();
+    await d.device.connect(endpoint: target);
     if (!d.connections.snapshot.hardwareAuthenticated) {
       throw const DeviceFailure(DeviceFailureKind.unavailable);
     }
@@ -81,6 +95,12 @@ class _HardwareDevicePanelState extends State<HardwareDevicePanel> {
       await d.playlists.loadPlaylists();
     }
     await d.playback.refreshRemote();
+    if (d.device.state.data.capabilities?.supports(
+          DeviceOperation.wifiStatus,
+        ) ==
+        true) {
+      await loadWifi();
+    }
   }
 
   Future<void> loadWifi() async {
@@ -88,12 +108,23 @@ class _HardwareDevicePanelState extends State<HardwareDevicePanel> {
     saved = ((await command(DeviceOperation.wifiSaved))['networks'] as List)
         .map(DeviceProtocol.object)
         .toList();
+    final operation = wifi?['operation'];
+    if (operation is Map &&
+        [
+          'prepared',
+          'connecting',
+          'awaiting_confirmation',
+        ].contains(operation['phase'])) {
+      _networkOperation = operation['id'] as String?;
+      _networkDeadline = operation['deadline'] as int?;
+      if (_statusTimer?.isActive != true) _watchWifi();
+    }
   }
 
   Future<void> scanWifi() async {
-    networks = ((await command(DeviceOperation.wifiScan))['networks'] as List)
-        .map(DeviceProtocol.object)
-        .toList();
+    final scan = await command(DeviceOperation.wifiScan);
+    if (scan['scan_available'] == false) notice = 'Hotspot mode: showing cached results. Enter a network manually to avoid interrupting the hotspot.';
+    networks = (scan['networks'] as List).map(DeviceProtocol.object).toList();
     await loadWifi();
   }
 
@@ -158,12 +189,16 @@ class _HardwareDevicePanelState extends State<HardwareDevicePanel> {
     );
     try {
       if (accepted == true) {
-        await command(DeviceOperation.wifiConnect, {
+        final accepted = await command(DeviceOperation.wifiConnect, {
           'ssid': network['ssid'],
           'ssid_bytes': network['ssid_bytes'],
           'security': security,
           if (security != 'open') 'password': password.text,
         });
+        await actions.dependencies.device.disconnect();
+        _networkOperation = accepted['operation_id'] as String?;
+        _networkDeadline = accepted['deadline'] as int?;
+        _networkMessage = 'Switch requested. If needed, join the target network in OS Wi-Fi settings. Reconnecting with saved trust; changes are undone if not confirmed within 90 seconds.';
         _watchWifi();
       }
     } finally {
@@ -175,17 +210,91 @@ class _HardwareDevicePanelState extends State<HardwareDevicePanel> {
   void _watchWifi() {
     _statusTimer?.cancel();
     var attempts = 0;
-    _statusTimer = Timer.periodic(const Duration(seconds: 2), (timer) async {
+    _statusTimer = Timer.periodic(const Duration(seconds: 3), (timer) async {
       if (!mounted || attempts++ > 50) {
         timer.cancel();
         return;
       }
       if (busy) return;
       await run(() async {
-        await loadWifi();
-        if (wifi?['state'] == 100 || wifi?['state'] == 120) timer.cancel();
+        final d = actions.dependencies;
+        if (!d.connections.snapshot.hardwareAuthenticated) {
+          await d.device.connect(endpoint: endpoint());
+        }
+        try {
+          await loadWifi();
+        } on DeviceFailure catch (error) {
+          if (error.kind == DeviceFailureKind.transient ||
+              error.kind == DeviceFailureKind.unavailable) {
+            await d.device.disconnect();
+          }
+          rethrow;
+        }
+        final operation = wifi?['operation'];
+        if (operation is Map &&
+            operation['phase'] == 'awaiting_confirmation' &&
+            operation['id'] == _networkOperation) {
+          await command(DeviceOperation.wifiConfirm, {
+            'operation_id': _networkOperation,
+          });
+          await loadWifi();
+          timer.cancel();
+          _networkMessage =
+              'Network confirmed. Existing companion trust was preserved.';
+          _networkOperation = null;
+          _networkDeadline = null;
+        } else if (operation is Map &&
+            [
+              'rolled_back',
+              'hotspot_restored',
+              'recovery_failed',
+            ].contains(operation['phase'])) {
+          timer.cancel();
+          _networkOperation = null;
+          _networkDeadline = null;
+          _networkMessage = switch (operation['phase']) {
+            'hotspot_restored' => 'Hotspot restored. Join CT-A2000 in OS Wi-Fi settings, then reconnect.',
+            'rolled_back' => 'The previous network was restored. Reconnect with your saved device trust.',
+            _ => 'Network recovery did not finish. Check the Radxa network status in the administrator terminal.',
+          };
+        }
       });
     });
+  }
+
+  Future<void> enterNetwork() async {
+    final ssid = TextEditingController();
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Enter Wi-Fi network'),
+        content: TextField(
+          controller: ssid,
+          decoration: const InputDecoration(labelText: 'SSID'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Next'),
+          ),
+        ],
+      ),
+    );
+    try {
+      if (accepted == true && ssid.text.isNotEmpty) {
+        await configure({
+          'ssid': ssid.text,
+          'ssid_bytes': utf8.encode(ssid.text),
+          'rsn_flags': 1,
+        });
+      }
+    } finally {
+      ssid.dispose();
+    }
   }
 
   Future<bool> confirm(String title, String description) async =>
@@ -216,6 +325,8 @@ class _HardwareDevicePanelState extends State<HardwareDevicePanel> {
   @override
   void dispose() {
     _statusTimer?.cancel();
+    _endpoint.dispose();
+    _bundle.dispose();
     super.dispose();
   }
 
@@ -242,35 +353,125 @@ class _HardwareDevicePanelState extends State<HardwareDevicePanel> {
               if (trust != null) Text(trust.deviceId, style: mutedStyle),
               if (busy) const LinearProgressIndicator(),
               if (error != null) Text(error!, style: mutedStyle),
+              if (notice != null) Text(notice!, style: mutedStyle),
+              if (_networkMessage != null)
+                Text(_networkMessage!, style: mutedStyle),
             ],
           ),
         ),
         if (widget.screen == AppScreen.connections) ...[
-          const Text(
-            'First setup: open the short enrollment window on the Radxa and pair through Windows Bluetooth using the SSH-terminal passkey. Then discover and enroll below.',
-            style: mutedStyle,
+          if (trust == null)
+            const Text(
+              'First setup: open Wi-Fi enrollment in the administrator terminal, then paste its private bundle below.',
+              style: mutedStyle,
+            ),
+          TextField(
+            controller: _endpoint,
+            autocorrect: false,
+            decoration: const InputDecoration(
+              labelText: 'Device hostname or IP (optional port)',
+            ),
           ),
-          button('Discover via BLE', d.device.scanForDevices),
+          button('Use hotspot gateway', () async {
+            _endpoint.text = 'https://10.42.0.1:8443';
+            notice = 'Join the CT-A2000 hotspot in your operating system Wi-Fi settings, then check or connect here.';
+          }),
+          button('Check entered address', () async {
+            final uri = endpoint();
+            if (uri == null) {
+              throw const DeviceFailure(DeviceFailureKind.invalidInput);
+            }
+            await d.adapters!.probeWifi(uri);
+            notice =
+                'API port reachable. Device identity has not been verified.';
+          }),
+          if (trust == null) ...[
+            TextField(
+              controller: _bundle,
+              obscureText: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: const InputDecoration(
+                labelText: 'Private administrator enrollment JSON',
+              ),
+            ),
+            button('Enroll through Wi-Fi', () async {
+              final text = _bundle.text;
+              final bundle = validateWifiBundle(
+                DeviceProtocol.object(jsonDecode(text)),
+              );
+              if (!await confirm(
+                'Verify device identity',
+                'Compare this SHA-256 certificate fingerprint with your trusted Linux terminal before continuing.\n\n${bundle['certificate_sha256']}\n\nTLS name: ${bundle['tls_server_name']}\nDevice: ${bundle['device_id']}',
+              )) {
+                return;
+              }
+              _bundle.clear();
+              await d.device.enrollWifi(text, endpoint());
+              await connect();
+              notice = 'Wi-Fi enrollment verified and trust saved.';
+            }),
+            button('Resume Wi-Fi enrollment', () async {
+              await d.device.enrollWifi('', endpoint(), resume: true);
+              await connect();
+            }),
+          ],
+          button('Discover via BLE', () async {
+            await d.device.scanForDevices();
+            if (d.device.state.data.nearby.isEmpty) notice = 'No CT-A2000 BLE advertisement found. Check that the device is powered on and enrollment is open.';
+          }),
           button('Discover local Wi-Fi devices', () async {
             wifiDevices = await d.adapters!.discoverWifi();
+            if (wifiDevices.isEmpty) notice = 'No CT-A2000 service advertisements received. Confirm the same local network and check multicast diagnostics.';
           }),
           for (final uri in wifiDevices)
-            Text(
-              '${uri.host}:${uri.port} ? discovery candidate; enrollment requires authenticated BLE',
-              style: mutedStyle,
+            ListTile(
+              title: Text('${uri.host}:${uri.port}'),
+              subtitle: const Text(
+                'Discovered service - identity not yet verified',
+              ),
+              trailing: TextButton(
+                onPressed: busy
+                    ? null
+                    : () => run(() async {
+                        await d.adapters!.probeWifi(uri);
+                        if (trust == null) {
+                          notice = 'Device API port is reachable. Paste the administrator bundle and enroll through Wi-Fi to establish trust.';
+                          return;
+                        }
+                        await connect(target: uri);
+                        notice =
+                            'Connected with the enrolled device certificate.';
+                      }),
+                child: Text(trust == null ? 'Check connection' : 'Connect'),
+              ),
             ),
           for (final peer in d.device.state.data.nearby)
             button('Enroll ${peer.displayName ?? peer.discoveryId}', () async {
               await d.device.pairWithCode(peer.discoveryId, '');
               await connect();
             }),
-          if (trust != null) button('Connect / reconnect', connect),
+          if (trust != null)
+            button('Connect / reconnect', () => connect(target: endpoint())),
+          if (_networkOperation != null)
+            button('Resume network change / reconnect', () async {
+              _watchWifi();
+            }),
+          if (_networkDeadline != null)
+            Text(
+              'Network change deadline: ${DateTime.fromMillisecondsSinceEpoch(_networkDeadline!).toLocal()}',
+              style: mutedStyle,
+            ),
           if (connected) ...[
             button('Disconnect companion', d.device.disconnect),
             button('Scan Wi-Fi networks', scanWifi),
+            button('Enter Wi-Fi network manually', enterNetwork),
             button('Refresh Wi-Fi status', loadWifi),
             if (wifi != null)
-              Text('Wi-Fi: ${_wifiStatus(wifi?['state'])}', style: mutedStyle),
+              Text(
+                'Wi-Fi: ${_wifiStatus(wifi?['state'])} - ${wifi?['mode'] ?? ''} ${wifi?['ssid'] ?? ''}',
+                style: mutedStyle,
+              ),
             for (final network in networks)
               ListTile(
                 title: Text(network['ssid'] as String? ?? '(hidden network)'),
@@ -296,21 +497,26 @@ class _HardwareDevicePanelState extends State<HardwareDevicePanel> {
                       onPressed: busy
                           ? null
                           : () => run(() async {
-                              await command(DeviceOperation.wifiConnect, {
-                                'uuid': network['uuid'],
-                              });
+                              final accepted = await command(
+                                DeviceOperation.wifiConnect,
+                                {'uuid': network['uuid']},
+                              );
+                              await d.device.disconnect();
+                              _networkOperation =
+                                  accepted['operation_id'] as String?;
+                              _networkDeadline = accepted['deadline'] as int?;
                               _watchWifi();
                             }),
                       icon: const Icon(Icons.wifi),
                     ),
                     IconButton(
                       tooltip: 'Forget saved network',
-                      onPressed: busy
+                      onPressed: busy || network['hotspot'] == true
                           ? null
                           : () => run(() async {
                               if (await confirm(
                                 'Forget Wi-Fi network?',
-                                'If this network is active, Wi-Fi will disconnect. BLE remains available.',
+                                'Connect another network before forgetting an active profile. The fallback hotspot is protected.',
                               )) {
                                 await command(DeviceOperation.wifiForget, {
                                   'uuid': network['uuid'],

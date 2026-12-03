@@ -16,6 +16,7 @@ enum DeviceOperation {
   wifiSaved,
   wifiStatus,
   wifiConnect,
+  wifiConfirm,
   wifiForget,
   audioScan,
   audioDevices,

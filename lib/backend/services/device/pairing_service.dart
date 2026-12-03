@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
 
 import '../../models/device_models.dart';
 import 'device_contracts.dart';
 import 'json_http_client.dart';
+import 'wifi_enrollment.dart';
 
 /// Coordinates platform enrollment and commits credentials only after verification.
 class PairingService {
@@ -10,6 +13,8 @@ class PairingService {
     required this.settings,
     required this.credentials,
     this.disconnect,
+    this.wifiEnrollment,
+    this.wifiTransport,
     BondingProvisioningAdapter? bondingAdapter,
     IdentityAuthorizationVerifier? identityVerifier,
     DeviceDiscoveryAdapter? discoveryAdapter,
@@ -23,6 +28,8 @@ class PairingService {
     required this.settings,
     required this.credentials,
     this.disconnect,
+    this.wifiEnrollment,
+    this.wifiTransport,
     required BondingProvisioningAdapter bondingAdapter,
     required IdentityAuthorizationVerifier identityVerifier,
     DeviceDiscoveryAdapter? discoveryAdapter,
@@ -33,6 +40,8 @@ class PairingService {
        _clock = clock ?? DateTime.now,
        testOnly = true;
 
+  final WifiEnrollmentAdapter? wifiEnrollment;
+  final DeviceTransport? wifiTransport;
   final DeviceSettingsStore settings;
   final CredentialStore credentials;
   final BondingProvisioningAdapter? _bonding;
@@ -182,6 +191,7 @@ class PairingService {
               deviceId: result.deviceId,
               credential: result.credential,
               pinnedIdentity: result.pinnedIdentity,
+              tlsServerName: result.baseUri.host,
             ),
           );
           _check(generation);
@@ -216,6 +226,173 @@ class PairingService {
       rethrow;
     } catch (_) {
       throw const DeviceFailure(DeviceFailureKind.storage);
+    } finally {
+      _busy = false;
+    }
+  }
+
+  Future<void> pairWifi(
+    String bundleText,
+    Uri? endpoint, {
+    bool resume = false,
+  }) async {
+    if (_disposed || _busy) {
+      throw const DeviceFailure(DeviceFailureKind.unavailable);
+    }
+    final store = credentials;
+    final adapter = wifiEnrollment, transport = wifiTransport;
+    if (store is! PendingEnrollmentStore ||
+        adapter == null ||
+        transport == null) {
+      throw const DeviceFailure(DeviceFailureKind.unsupported);
+    }
+    final pendingStore = store as PendingEnrollmentStore;
+    cancel();
+    final generation = _generation;
+    final cancellation = _operation = RequestCancellation();
+    _busy = true;
+    try {
+      await _writes;
+      _check(generation);
+      Map<String, Object?> pending;
+      final staged = await pendingStore.readPendingEnrollment();
+      if (resume) {
+        if (staged == null) {
+          throw const DeviceFailure(
+            DeviceFailureKind.unavailable,
+            diagnostic: 'There is no pending Wi-Fi enrollment.',
+          );
+        }
+        pending = Map<String, Object?>.from(jsonDecode(staged) as Map);
+      } else {
+        if (staged == null &&
+            (await settings.read() != null ||
+                await credentials.read() != null)) {
+          throw const DeviceFailure(
+            DeviceFailureKind.untrusted,
+            diagnostic: 'A device is already saved. Reconnect using its existing trust.',
+          );
+        }
+        final bundle = validateWifiBundle(
+          Map<String, Object?>.from(jsonDecode(bundleText) as Map),
+        );
+        final target = endpoint ?? Uri.parse(bundle['endpoint'] as String);
+        HttpConfiguration(baseUri: target);
+        final random = Random.secure();
+        String hex(int length) => List.generate(
+          length,
+          (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+        ).join();
+        final previous = staged == null
+            ? null
+            : Map<String, Object?>.from(jsonDecode(staged) as Map);
+        final candidate = previous == null
+            ? DeviceCredentials(
+                deviceId: bundle['device_id'] as String,
+                credential: hex(32),
+                pinnedIdentity: bundle['certificate_pem'] as String,
+                tlsServerName: bundle['tls_server_name'] as String,
+              )
+            : DeviceCredentials.fromMap(
+                Map<String, Object?>.from(previous['credentials'] as Map),
+              );
+        if (candidate.deviceId != bundle['device_id'] ||
+            candidate.tlsServerName != bundle['tls_server_name'] ||
+            certificateFingerprint(candidate.pinnedIdentity) !=
+                bundle['certificate_sha256']) {
+          throw const DeviceFailure(
+            DeviceFailureKind.identity,
+            diagnostic:
+                'A replacement bundle must identify the same pending device.',
+          );
+        }
+        // Verify TLS before staging an unusable certificate. This status probe
+        // cannot authorize a token; durable staging still precedes redemption.
+        try {
+          await transport.authenticate(
+            DeviceSettings(deviceId: candidate.deviceId, baseUri: target),
+            candidate,
+            cancellation,
+          );
+        } on DeviceFailure catch (error) {
+          if (error.kind != DeviceFailureKind.authentication) rethrow;
+        } finally {
+          await transport.disconnect();
+        }
+        _check(generation);
+        pending = {
+          'bundle': bundle,
+          'endpoint': target.toString(),
+          'credentials': candidate.toMap(),
+          'companionId': previous?['companionId'] ?? hex(16),
+        };
+        final write = _writes.then((_) async {
+          _check(generation);
+          await pendingStore.writePendingEnrollment(jsonEncode(pending));
+        });
+        _writes = write.then<void>((_) {}, onError: (Object _) {});
+        await write;
+      }
+      _check(generation);
+      final bundle = validateWifiBundle(
+        Map<String, Object?>.from(pending['bundle'] as Map),
+        allowExpired: true,
+      );
+      final candidate = DeviceCredentials.fromMap(
+        Map<String, Object?>.from(pending['credentials'] as Map),
+      );
+      final target = endpoint ?? Uri.parse(pending['endpoint'] as String);
+      final deviceSettings = DeviceSettings(
+        deviceId: candidate.deviceId,
+        baseUri: target,
+      );
+      bool authenticated = false;
+      try {
+        await transport.authenticate(deviceSettings, candidate, cancellation);
+        authenticated = true;
+      } on DeviceFailure catch (error) {
+        if (error.kind != DeviceFailureKind.authentication) rethrow;
+      } finally {
+        await transport.disconnect();
+      }
+      _check(generation);
+      if (!authenticated) {
+        await adapter.enrollWifi(
+          bundle,
+          target,
+          candidate,
+          pending['companionId'] as String,
+          cancellation,
+        );
+        _check(generation);
+        try {
+          await transport.authenticate(deviceSettings, candidate, cancellation);
+        } finally {
+          await transport.disconnect();
+        }
+      }
+      _check(generation);
+      final commit = _writes.then((_) async {
+        _check(generation);
+        await credentials.write(candidate);
+        await settings.write(deviceSettings);
+        _check(generation);
+        await pendingStore.clearPendingEnrollment();
+      });
+      _writes = commit.then<void>((_) {}, onError: (Object _) {});
+      await commit;
+    } on DeviceFailure {
+      rethrow;
+    } on FormatException {
+      throw const DeviceFailure(
+        DeviceFailureKind.invalidInput,
+        diagnostic: 'Paste the complete administrator enrollment JSON.',
+      );
+    } catch (_) {
+      throw const DeviceFailure(
+        DeviceFailureKind.storage,
+        diagnostic: 'Enrollment did not finish. Its protected pending record can be resumed.',
+      );
     } finally {
       _busy = false;
     }

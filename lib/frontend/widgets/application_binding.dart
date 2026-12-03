@@ -18,6 +18,7 @@ final frontendRouteObserver = RouteObserver<ModalRoute<void>>();
 
 String actionError(Object error) {
   if (error is DeviceControllerFailure) {
+    if (error.message != 'Device operation failed') return error.message;
     return switch (error.deviceFailure.name) {
       'authentication' => 'Device authentication failed.',
       'authorization' => 'This phone is not authorized for that operation.',

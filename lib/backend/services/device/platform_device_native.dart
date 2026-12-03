@@ -1,10 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:bluetooth_low_energy/bluetooth_low_energy.dart';
-import 'package:multicast_dns/multicast_dns.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart';
+
+import 'native_network_discovery.dart';
+import 'wifi_identity.dart';
+import 'wifi_enrollment.dart';
+export 'native_network_discovery.dart' show discoverWifiDevices;
 
 import '../../models/device_models.dart';
 import 'device_contracts.dart';
@@ -13,14 +18,41 @@ import 'json_http_client.dart';
 import 'platform_device_adapters.dart';
 
 PlatformDeviceAdapters? createDeviceAdapters() =>
-    Platform.isWindows ? NativeDeviceAdapters() : null;
+    ((Platform.isWindows && defaultTargetPlatform == TargetPlatform.windows) ||
+        (Platform.isAndroid &&
+            defaultTargetPlatform == TargetPlatform.android) ||
+        (Platform.isIOS && defaultTargetPlatform == TargetPlatform.iOS))
+    ? NativeDeviceAdapters()
+    : null;
+
+/// Aggregates advertisements and scan responses; names never establish a match.
+class BleScanObservations {
+  BleScanObservations(this.service);
+  final UUID service;
+  int advertisements = 0;
+  final matching = <String>{};
+  final observedServices = <UUID>{};
+  bool observe(String id, Iterable<UUID> services) {
+    advertisements++;
+    final values = services.toSet();
+    if (observedServices.length < 32) observedServices.addAll(values.take(32));
+    if (values.contains(service)) matching.add(id);
+    return matching.contains(id);
+  }
+
+  String get emptyDiagnostic => advertisements == 0
+      ? 'Windows received no BLE advertisements. Check the radio and backend BLE readiness.'
+      : 'Windows received $advertisements BLE advertisements, but none advertised the CT-A2000 service UUID. Check backend GATT and advertisement registration.';
+}
 
 class NativeDeviceAdapters
     implements
         PlatformDeviceAdapters,
         DeviceDiscoveryAdapter,
         BondingProvisioningAdapter,
-        IdentityAuthorizationVerifier {
+        IdentityAuthorizationVerifier,
+        WifiEnrollmentAdapter {
+  NativeDeviceAdapters([this._central]);
   CentralManager? _central;
   StreamSubscription<PeripheralConnectionStateChangedEventArgs>?
   _connectionSubscription;
@@ -45,6 +77,7 @@ class NativeDeviceAdapters
   List<GATTCharacteristic> _characteristics = [];
   ProvisioningResult? _provisioned;
   Future<void> _serial = Future.value();
+  Future<void> _scanSerial = Future.value();
   @override
   late final DeviceTransport wifi = _WifiTransport();
   @override
@@ -57,24 +90,205 @@ class NativeDeviceAdapters
   IdentityAuthorizationVerifier get verifier => this;
   @override
   Future<List<Uri>> discoverWifi() => discoverWifiDevices();
-  static const service = '672ba7a0-28b1-4ab8-b94f-0551354fce00';
   @override
-  Future<List<NearbyDevice>> discover(RequestCancellation cancellation) async {
-    final subscription = central.discovered.listen((event) {
-      _peers[event.peripheral.uuid.toString()] = event.peripheral;
-    });
+  Future<void> probeWifi(Uri endpoint) => probeDeviceEndpoint(endpoint);
+  @override
+  Future<void> enrollWifi(
+    Map<String, Object?> bundle,
+    Uri endpoint,
+    DeviceCredentials candidate,
+    String companionId,
+    RequestCancellation cancellation,
+  ) async {
+    validateWifiBundle(bundle);
+    final client = pinnedWifiClient(candidate, endpoint);
     try {
-      await central.startDiscovery(serviceUUIDs: [UUID.fromString(service)]);
-      await Future.any([
-        Future<void>.delayed(const Duration(seconds: 5)),
-        cancellation.cancelled,
-      ]);
+      if (cancellation.isCancelled) {
+        throw const DeviceFailure(DeviceFailureKind.cancelled);
+      }
+      final request = await client.postUrl(
+        endpoint.resolve('/v1/enrollment/wifi'),
+      );
+      request.followRedirects = false;
+      request.headers.contentType = ContentType.json;
+      request.write(
+        jsonEncode({
+          'session_id': bundle['session_id'],
+          'enrollment_secret': bundle['enrollment_secret'],
+          'device_id': candidate.deviceId,
+          'companion_id': companionId,
+          'credential': candidate.credential,
+        }),
+      );
+      final response = await request.close().timeout(
+        const Duration(seconds: 8),
+      );
+      final text = await utf8.decoder
+          .bind(response)
+          .join()
+          .timeout(const Duration(seconds: 4));
+      if (response.statusCode != 200) {
+        throw DeviceFailure(
+          response.statusCode >= 500
+              ? DeviceFailureKind.transient
+              : response.statusCode == 403
+              ? DeviceFailureKind.authorization
+              : DeviceFailureKind.protocol,
+          diagnostic: response.statusCode >= 500
+              ? 'Enrollment could not finish. Resume the protected pending enrollment.'
+              : 'Wi-Fi enrollment was rejected. It may be expired, consumed, or a companion is already authorized.',
+        );
+      }
+      final value = DeviceProtocol.object(jsonDecode(text));
+      if (value['device_id'] != candidate.deviceId ||
+          value['accepted'] != true) {
+        throw const DeviceFailure(DeviceFailureKind.identity);
+      }
+    } on HandshakeException {
+      throw const DeviceFailure(
+        DeviceFailureKind.identity,
+        diagnostic: 'The device certificate or TLS identity did not match the enrollment bundle.',
+      );
+    } on SocketException {
+      throw const DeviceFailure(DeviceFailureKind.transient);
+    } on TimeoutException {
+      throw const DeviceFailure(
+        DeviceFailureKind.transient,
+        diagnostic: 'Enrollment reply was interrupted. Resume the pending enrollment before opening another window.',
+      );
     } finally {
-      await central.stopDiscovery();
-      await subscription.cancel();
+      client.close(force: true);
+    }
+  }
+
+  static const service = '672ba7a0-28b1-4ab8-b94f-0551354fce00';
+  Future<void> _ready(RequestCancellation cancellation) async {
+    if (cancellation.isCancelled) {
+      throw const DeviceFailure(DeviceFailureKind.cancelled);
+    }
+    if (central.state == BluetoothLowEnergyState.unknown) {
+      final initialized = Completer<void>();
+      final subscription = central.stateChanged.listen((event) {
+        if (event.state != BluetoothLowEnergyState.unknown &&
+            !initialized.isCompleted) {
+          initialized.complete();
+        }
+      });
+      try {
+        if (central.state != BluetoothLowEnergyState.unknown &&
+            !initialized.isCompleted) {
+          initialized.complete();
+        }
+        await Future.any([
+          initialized.future,
+          cancellation.cancelled.then(
+            (_) => throw const DeviceFailure(DeviceFailureKind.cancelled),
+          ),
+        ]).timeout(
+          const Duration(seconds: 8),
+          onTimeout: () => throw const DeviceFailure(
+            DeviceFailureKind.unavailable,
+            diagnostic: 'Windows Bluetooth adapter initialization timed out.',
+          ),
+        );
+      } finally {
+        await subscription.cancel();
+      }
     }
     if (cancellation.isCancelled) {
       throw const DeviceFailure(DeviceFailureKind.cancelled);
+    }
+    if (central.state != BluetoothLowEnergyState.poweredOn) {
+      throw DeviceFailure(
+        DeviceFailureKind.unavailable,
+        diagnostic: 'Windows Bluetooth adapter is ${central.state.name}.',
+      );
+    }
+  }
+
+  @override
+  Future<List<NearbyDevice>> discover(RequestCancellation cancellation) {
+    final result = _scanSerial.then((_) => _discover(cancellation));
+    _scanSerial = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  Future<List<NearbyDevice>> _discover(RequestCancellation cancellation) async {
+    await _ready(cancellation);
+    _peers.clear();
+    final observations = BleScanObservations(UUID.fromString(service));
+    final subscription = central.discovered.listen((event) {
+      final id = event.peripheral.uuid.toString();
+      final services = [
+        ...event.advertisement.serviceUUIDs,
+        ...event.advertisement.serviceData.keys,
+      ];
+      if (observations.observe(id, services)) _peers[id] = event.peripheral;
+      if (observations.advertisements <= 12) {
+        debugPrint(
+          'CT-A2000 BLE advertisement ${observations.advertisements}: UUIDs=${services.join(',')}, RSSI=${event.rssi}',
+        );
+      }
+    });
+    try {
+      for (final useFilter in [true, false]) {
+        debugPrint(
+          'CT-A2000 BLE scan: ${useFilter ? 'service filter' : 'local UUID matching'}',
+        );
+        var scanning = false;
+        try {
+          scanning = true;
+          await central
+              .startDiscovery(
+                serviceUUIDs: useFilter ? [UUID.fromString(service)] : [],
+              )
+              .timeout(const Duration(seconds: 8));
+          await Future.any([
+            Future<void>.delayed(const Duration(seconds: 5)),
+            cancellation.cancelled,
+          ]);
+        } finally {
+          if (scanning) {
+            try {
+              await central.stopDiscovery().timeout(const Duration(seconds: 5));
+            } catch (_) {
+              throw const DeviceFailure(
+                DeviceFailureKind.unavailable,
+                diagnostic: 'Windows BLE scan could not stop within its deadline. Check the Bluetooth adapter before scanning again.',
+              );
+            }
+          }
+        }
+        if (cancellation.isCancelled) {
+          throw const DeviceFailure(DeviceFailureKind.cancelled);
+        }
+        if (_peers.isNotEmpty) break;
+      }
+    } on DeviceFailure {
+      rethrow;
+    } on TimeoutException {
+      throw const DeviceFailure(
+        DeviceFailureKind.unavailable,
+        diagnostic:
+            'Windows BLE scanning did not start or finish within its deadline.',
+      );
+    } on PlatformException catch (error) {
+      throw DeviceFailure(
+        DeviceFailureKind.unavailable,
+        diagnostic:
+            'Windows BLE scan failed (${error.code}). Check the Bluetooth adapter diagnostics.',
+      );
+    } finally {
+      await subscription.cancel();
+    }
+    debugPrint(
+      'CT-A2000 BLE scan completed: ${observations.advertisements} advertisement(s), ${_peers.length} candidate(s), UUIDs=${observations.observedServices.join(',')}',
+    );
+    if (_peers.isEmpty) {
+      throw DeviceFailure(
+        DeviceFailureKind.unavailable,
+        diagnostic: observations.emptyDiagnostic,
+      );
     }
     return _peers.keys
         .map(
@@ -107,7 +321,22 @@ class NativeDeviceAdapters
     if (peers.isEmpty) throw const DeviceFailure(DeviceFailureKind.unavailable);
     // Each candidate is authenticated by the protected GATT request, never its name.
     final peer = peers.first;
-    await central.connect(peer).timeout(const Duration(seconds: 10));
+    await _ready(cancellation);
+    try {
+      await central.connect(peer).timeout(const Duration(seconds: 10));
+    } on PlatformException catch (error) {
+      throw DeviceFailure(
+        DeviceFailureKind.transient,
+        diagnostic:
+            'Windows GATT connection failed (${error.code}). Verify LE discovery and the enrollment window.',
+      );
+    } on TimeoutException {
+      throw const DeviceFailure(
+        DeviceFailureKind.transient,
+        diagnostic:
+            'Windows GATT connection timed out before service discovery.',
+      );
+    }
     try {
       final services = await central.discoverGATT(peer);
       _characteristics = services
@@ -139,8 +368,60 @@ class NativeDeviceAdapters
     required String passkey,
     RequestCancellation? cancellation,
   }) async {
+    if (!Platform.isWindows) {
+      throw const DeviceFailure(
+        DeviceFailureKind.unsupported,
+        diagnostic: 'Use Wi-Fi enrollment on this platform.',
+      );
+    }
     final cancel = cancellation ?? RequestCancellation();
+    await _ready(cancel);
+    if (!_peers.containsKey(deviceId)) await discover(cancel);
+    final peer = _peers[deviceId];
+    if (peer == null) {
+      throw const DeviceFailure(
+        DeviceFailureKind.unavailable,
+        diagnostic: 'The selected BLE device is no longer visible. Scan again.',
+      );
+    }
+    final address = peer.uuid.value
+        .skip(10)
+        .fold<int>(0, (value, byte) => (value << 8) | byte);
+    debugPrint('CT-A2000 requesting authenticated Windows LE pairing');
+    try {
+      await const MethodChannel('cta2000/windows_pairing')
+          .invokeMethod<int>('pair', address)
+          .timeout(const Duration(seconds: 110));
+    } on PlatformException catch (error) {
+      throw DeviceFailure(
+        DeviceFailureKind.authentication,
+        diagnostic:
+            'Windows pairing failed (${error.code}). Keep the Radxa enrollment terminal open and complete its passkey dialog.',
+      );
+    } on TimeoutException {
+      throw const DeviceFailure(
+        DeviceFailureKind.authentication,
+        diagnostic: 'Windows pairing timed out. Reopen enrollment and complete the Windows passkey prompt.',
+      );
+    }
+    if (cancel.isCancelled) {
+      throw const DeviceFailure(DeviceFailureKind.cancelled);
+    }
     await _connect(deviceId, cancel);
+    try {
+      await central.writeCharacteristic(
+        _peer!,
+        _characteristic('03'),
+        value: Uint8List.fromList([0]),
+        type: GATTCharacteristicWriteType.withResponse,
+      );
+    } on PlatformException catch (error) {
+      throw DeviceFailure(
+        DeviceFailureKind.authorization,
+        diagnostic:
+            'Secure BLE enrollment could not start (${error.code}). Check the enrollment window and authenticated bond.',
+      );
+    }
     // BlueZ requires authenticated Secure Connections for this read. Complete
     // Windows OS passkey pairing using the code displayed in the SSH terminal.
     final bytes = await _readPages('03', cancel);
@@ -195,10 +476,23 @@ class NativeDeviceAdapters
       if (cancel.isCancelled) {
         throw const DeviceFailure(DeviceFailureKind.cancelled);
       }
-      final fragment = await central.readCharacteristic(
-        _peer!,
-        _characteristic(suffix),
-      );
+      late Uint8List fragment;
+      try {
+        fragment = await central
+            .readCharacteristic(_peer!, _characteristic(suffix))
+            .timeout(const Duration(seconds: 8));
+      } on PlatformException catch (error) {
+        throw DeviceFailure(
+          DeviceFailureKind.authorization,
+          diagnostic:
+              'Secure BLE read failed (${error.code}). Check the enrollment terminal and authenticated pairing.',
+        );
+      } on TimeoutException {
+        throw const DeviceFailure(
+          DeviceFailureKind.transient,
+          diagnostic: 'BLE credential/status transfer timed out. Retry enrollment on the same bonded device.',
+        );
+      }
       if (fragment.length < 2 || fragment.length > 20 || fragment[0] > 1) {
         throw const DeviceFailure(DeviceFailureKind.protocol);
       }
@@ -353,10 +647,7 @@ class _WifiTransport implements DeviceTransport, DeviceEventTransport {
   ) async {
     await disconnect();
     try {
-      final context = SecurityContext(withTrustedRoots: false)
-        ..setTrustedCertificatesBytes(utf8.encode(credentials.pinnedIdentity));
-      _client = HttpClient(context: context)
-        ..connectionTimeout = const Duration(seconds: 4);
+      _client = pinnedWifiClient(credentials, settings.baseUri);
       _settings = settings;
       _credentials = credentials;
       final value = await _request({
@@ -402,10 +693,22 @@ class _WifiTransport implements DeviceTransport, DeviceEventTransport {
       );
     } on HandshakeException {
       await disconnect();
-      throw const DeviceFailure(DeviceFailureKind.identity);
+      throw const DeviceFailure(
+        DeviceFailureKind.identity,
+        diagnostic: 'Device TLS certificate or hostname validation failed. Trust was not changed.',
+      );
     } on SocketException {
       await disconnect();
       throw const DeviceFailure(DeviceFailureKind.transient);
+    } on HttpException {
+      await disconnect();
+      throw const DeviceFailure(DeviceFailureKind.transient);
+    } on WebSocketException {
+      await disconnect();
+      throw const DeviceFailure(DeviceFailureKind.transient);
+    } on DeviceFailure {
+      await disconnect();
+      rethrow;
     }
   }
 
@@ -454,6 +757,8 @@ class _WifiTransport implements DeviceTransport, DeviceEventTransport {
       return jsonDecode(utf8.decode(bytes));
     } on SocketException {
       throw const DeviceFailure(DeviceFailureKind.transient);
+    } on HttpException {
+      throw const DeviceFailure(DeviceFailureKind.transient);
     } finally {
       ended.complete();
     }
@@ -475,31 +780,4 @@ class _WifiTransport implements DeviceTransport, DeviceEventTransport {
     _settings = null;
     _credentials = null;
   }
-}
-
-/// DNS-SD supplies candidates only; certificate validation establishes trust.
-Future<List<Uri>> discoverWifiDevices() async {
-  final client = MDnsClient();
-  final result = <Uri>[];
-  try {
-    await client.start();
-    await for (final ptr in client.lookup<PtrResourceRecord>(
-      ResourceRecordQuery.serverPointer('_cta2000._tcp.local'),
-    )) {
-      await for (final srv in client.lookup<SrvResourceRecord>(
-        ResourceRecordQuery.service(ptr.domainName),
-      )) {
-        result.add(
-          Uri(
-            scheme: 'https',
-            host: srv.target.replaceAll(RegExp(r'\.$'), ''),
-            port: srv.port,
-          ),
-        );
-      }
-    }
-  } finally {
-    client.stop();
-  }
-  return result;
 }

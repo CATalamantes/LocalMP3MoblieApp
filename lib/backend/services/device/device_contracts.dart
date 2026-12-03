@@ -18,8 +18,9 @@ enum DeviceFailureKind {
 }
 
 class DeviceFailure implements Exception {
-  const DeviceFailure(this.kind);
+  const DeviceFailure(this.kind, {this.diagnostic});
   final DeviceFailureKind kind;
+  final String? diagnostic;
   @override
   String toString() => 'DeviceFailure(${kind.name})';
 }
@@ -74,18 +75,22 @@ class DeviceCredentials {
     required this.deviceId,
     required this.credential,
     required this.pinnedIdentity,
+    this.tlsServerName,
   });
   final String deviceId, credential, pinnedIdentity;
+  final String? tlsServerName;
   Map<String, Object?> toMap() => {
     'deviceId': deviceId,
     'credential': credential,
     'pinnedIdentity': pinnedIdentity,
+    if (tlsServerName != null) 'tlsServerName': tlsServerName,
   };
   factory DeviceCredentials.fromMap(Map<String, Object?> map) =>
       DeviceCredentials(
         deviceId: map['deviceId'] as String,
         credential: map['credential'] as String,
         pinnedIdentity: map['pinnedIdentity'] as String,
+        tlsServerName: map['tlsServerName'] as String?,
       );
 }
 
@@ -168,12 +173,31 @@ class ConnectionSnapshot {
     this.phase, {
     this.transport,
     this.failure,
+    this.diagnostic,
     this.testOnly = false,
   });
   final ConnectionPhase phase;
   final TransportKind? transport;
   final DeviceFailureKind? failure;
+  final String? diagnostic;
   final bool testOnly;
   bool get hardwareAuthenticated =>
       !testOnly && phase == ConnectionPhase.authenticated;
+}
+
+/// Temporary encrypted recovery record; never treated as active authorization.
+abstract interface class PendingEnrollmentStore {
+  Future<String?> readPendingEnrollment();
+  Future<void> writePendingEnrollment(String value);
+  Future<void> clearPendingEnrollment();
+}
+
+abstract interface class WifiEnrollmentAdapter {
+  Future<void> enrollWifi(
+    Map<String, Object?> bundle,
+    Uri endpoint,
+    DeviceCredentials candidate,
+    String companionId,
+    RequestCancellation cancellation,
+  );
 }

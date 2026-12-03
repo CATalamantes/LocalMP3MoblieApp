@@ -1,4 +1,5 @@
 import 'controllers/device_controller.dart';
+import 'services/device/device_contracts.dart';
 import 'services/device/platform_device.dart';
 import 'services/device/platform_device_adapters.dart';
 import 'services/device/device_music_service.dart';
@@ -114,13 +115,13 @@ class AppDependencies {
     final repository = LocalMusicRepository(await local.open());
     final nativeWindows =
         !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
-    final platformAdapters = nativeWindows ? createDeviceAdapters() : null;
+    final platformAdapters = kIsWeb ? null : createDeviceAdapters();
     final registration = await DevelopmentAudioRegistrar(repository)
         .register(enabled: developmentAudioEnabled && !nativeWindows);
     final settings = nativeWindows
         ? WindowsDeviceSettingsStore()
         : MobileDeviceSettingsStore();
-    final credentials = nativeWindows
+    final CredentialStore credentials = nativeWindows
         ? WindowsCredentialStore()
         : MobileCredentialStore();
     final connections = ConnectionManager.production(
@@ -128,6 +129,7 @@ class AppDependencies {
       credentials: credentials,
       wifiTransport: platformAdapters?.wifi,
       bleTransport: platformAdapters?.ble,
+      discoverEndpoints: platformAdapters?.discoverWifi,
     );
     // Only platform adapters establish device sessions; a dev HTTP probe grants no trust.
     final dependencies = AppDependencies._(
@@ -138,6 +140,10 @@ class AppDependencies {
         settings: settings,
         credentials: credentials,
         disconnect: connections.disconnect,
+        wifiEnrollment: platformAdapters is WifiEnrollmentAdapter
+            ? platformAdapters as WifiEnrollmentAdapter
+            : null,
+        wifiTransport: platformAdapters?.wifi,
         bondingAdapter: platformAdapters?.bonding,
         discoveryAdapter: platformAdapters?.discovery,
         identityVerifier: platformAdapters?.verifier,

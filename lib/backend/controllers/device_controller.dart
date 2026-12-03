@@ -23,14 +23,14 @@ enum DevicePhase {
 }
 
 class DeviceControllerFailure extends ControllerFailure {
-  const DeviceControllerFailure(this.deviceFailure)
+  const DeviceControllerFailure(this.deviceFailure, {String? diagnostic})
     : super(
         deviceFailure == DeviceFailureKind.storage
             ? ControllerFailureKind.storage
             : deviceFailure == DeviceFailureKind.invalidInput
             ? ControllerFailureKind.invalidInput
             : ControllerFailureKind.unavailable,
-        'Device operation failed',
+        diagnostic ?? 'Device operation failed',
       );
   final DeviceFailureKind deviceFailure;
   @override
@@ -79,7 +79,7 @@ class DeviceController extends MusicController<DeviceData> {
   bool isEmpty(DeviceData data) => data.phase == DevicePhase.noTrustedDevice;
   @override
   ControllerFailure mapFailure(Object error) => error is DeviceFailure
-      ? DeviceControllerFailure(error.kind)
+      ? DeviceControllerFailure(error.kind, diagnostic: error.diagnostic)
       : super.mapFailure(error);
   @override
   ControllerFailure? failureForData(DeviceData data) =>
@@ -259,20 +259,50 @@ class DeviceController extends MusicController<DeviceData> {
     );
   }
 
-  Future<void> connect() => _connect(false);
+  Future<void> enrollWifi(String bundle, Uri? endpoint, {bool resume = false}) {
+    pairing.cancel();
+    return _perform(
+      DevicePhase.pairing,
+      (request) async {
+        await connections.disconnect();
+        _check(request);
+        await pairing.pairWifi(bundle, endpoint, resume: resume);
+        _check(request);
+        final saved = await pairing.loadSavedDevice();
+        return _data(
+          phase: DevicePhase.trustedDeviceSaved,
+          trusted: saved,
+          nearby: const [],
+        );
+      },
+      clearTelemetry: true,
+      enrollment: true,
+    );
+  }
+
+  Future<void> connect({Uri? endpoint}) => _connect(false, endpoint: endpoint);
   Future<void> autoReconnect() => _connect(true);
-  Future<void> _connect(bool automatic) {
+  Future<void> _connect(bool automatic, {Uri? endpoint}) {
     pairing.cancel();
     return _perform(
       automatic ? DevicePhase.reconnecting : DevicePhase.connecting,
       (request) async {
         final saved = await pairing.loadSavedDevice();
         _check(request);
-        await connections.reconnect(automatic: automatic, operation: 'status');
+        await connections.reconnect(
+          automatic: automatic,
+          operation: 'status',
+          endpoint: endpoint,
+        );
         _check(request);
         final snapshot = connections.snapshot;
         _rememberSecurity(snapshot.failure);
-        if (snapshot.failure != null) throw DeviceFailure(snapshot.failure!);
+        if (snapshot.failure != null) {
+          throw DeviceFailure(
+            snapshot.failure!,
+            diagnostic: snapshot.diagnostic,
+          );
+        }
         if (snapshot.phase == ConnectionPhase.authenticated &&
             (snapshot.hardwareAuthenticated ||
                 (snapshot.testOnly && client.testOnly))) {

@@ -7,5 +7,6 @@ abstract interface class PlatformDeviceAdapters {
   BondingProvisioningAdapter get bonding;
   IdentityAuthorizationVerifier get verifier;
   Future<List<Uri>> discoverWifi();
+  Future<void> probeWifi(Uri endpoint);
   Future<void> close();
 }

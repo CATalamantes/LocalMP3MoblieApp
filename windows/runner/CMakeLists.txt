@@ -8,6 +8,7 @@ project(runner LANGUAGES CXX)
 # Any new source files that you add to the application should be added here.
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
+  "windows_pairing.cpp"
   "main.cpp"
   "utils.cpp"
   "win32_window.cpp"
@@ -38,3 +39,7 @@ target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
+
+# WinRT authenticated OS pairing uses standard C++20 coroutines.
+target_compile_features(${BINARY_NAME} PRIVATE cxx_std_20)
+target_link_libraries(${BINARY_NAME} PRIVATE windowsapp)
