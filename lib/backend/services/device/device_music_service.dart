@@ -45,6 +45,8 @@ class DeviceMusicService {
         if (connections.snapshot.transport == TransportKind.wifi) {
           await synchronize();
         }
+        final value = await playback();
+        if (!_closed) _events.add(value);
       }
     } finally {
       _recovering = false;
@@ -59,21 +61,29 @@ class DeviceMusicService {
     _eventFailed = false;
     unawaited(_networkEvents?.cancel());
     _networkEvents = null;
+    final session = _session;
     final source = connections.deviceEvents;
     if (source != null) {
       _networkEvents = source.listen(
         (raw) {
+          if (_closed || session != connections.sessionGeneration) return;
           try {
             final value = DeviceProtocol.object(raw);
             final playback = DeviceProtocol.object(value['playback']);
-            if (!_closed) _events.add(playback);
+            _events.add({...playback, '_session_generation': session});
           } catch (error, stack) {
             if (!_closed) _events.addError(error, stack);
           }
         },
         onError: (Object error, StackTrace stack) {
+          if (_closed || session != connections.sessionGeneration) return;
           _eventFailed = true;
           if (!_closed) _events.addError(error, stack);
+        },
+        onDone: () {
+          if (_closed || session != connections.sessionGeneration) return;
+          _eventFailed = true;
+          _events.addError(const DeviceFailure(DeviceFailureKind.transient));
         },
       );
     }
@@ -95,6 +105,9 @@ class DeviceMusicService {
   Future<Map<String, Object?>> playback() async =>
       DeviceProtocol.object(await command(DeviceOperation.playbackState));
   void start() {
+    if (_timer != null) return;
+    connections.addListener(_connectionChanged);
+    _listen();
     _timer ??= Timer.periodic(const Duration(milliseconds: 500), (_) async {
       if (_closed || _polling || _recovering || connections.testOnly) return;
       _listen();
@@ -117,7 +130,8 @@ class DeviceMusicService {
       _polling = true;
       try {
         if (connections.snapshot.transport == TransportKind.wifi &&
-            _networkEvents != null) {
+            _networkEvents != null &&
+            !_eventFailed) {
           return;
         }
         final value = await playback();
@@ -128,6 +142,11 @@ class DeviceMusicService {
         _polling = false;
       }
     });
+  }
+
+  void _connectionChanged() {
+    if (_closed) return;
+    _listen();
   }
 
   Future<void> synchronize() async {
@@ -180,6 +199,7 @@ class DeviceMusicService {
 
   Future<void> close() async {
     _closed = true;
+    connections.removeListener(_connectionChanged);
     _timer?.cancel();
     await _writes;
     await _networkEvents?.cancel();

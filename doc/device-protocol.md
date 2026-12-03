@@ -157,3 +157,8 @@ The codec currently accepts proposal version 1 only. A future adapter/server mus
 - Hardware acceptance must verify physical button/window/OLED behavior, OS-secured BLE, independent identity/auth proofs, Keychain/Keystore persistence, pinned HTTPS and rotation, authorization rejection, revocation, secure reconnection/fallback, actual telemetry/commands, and Wi-Fi transfers. Browser/host doubles and loopback HTTP cannot satisfy these checks.
 
 Run the test/build/browser sequence in README and see `Increment5-report.md` for actual outcomes. Passing the hardware-free scope does not mark any hardware capability verified or enable production adapters.
+
+
+## Hardware queue contract (Increment 1, December 3, 2026)
+
+The current C++ hardware queue contract is documented in [the hardware protocol](../../Hardward/docs/protocol.md#queue-synchronization). `queueInsert(next: true)` inserts immediately after current; `next: false` appends. Queue UI selection sends `selectQueue(occurrence_id, revision, play: true)`. Removal/movement use occurrence IDs and structural revisions; move indices are final absolute hardware positions. `state_sequence` orders confirmed snapshots within an authenticated session. No bulk-clear control is exposed. Deploy the updated hardware backend before the app. See [the Increment 1 report](queue-increment-1.md) for testing and deployment.
